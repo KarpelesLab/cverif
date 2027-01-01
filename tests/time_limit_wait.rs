@@ -382,11 +382,9 @@ fn a_function_that_waits_until_the_run_deadline_was_not_started() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// Whether a line of a progress log is one of a result, and not one of the two that each
-/// check of constant time has beside those (`"phase":"ct"`, issue #267: a check is made for
-/// a round of them, and is no result of the report).
+/// Trials and constant-time checks have separate progress lines with a phase.
 fn of_a_result(line: &&str) -> bool {
-    !line.contains(",\"phase\":\"ct\",")
+    !line.contains(",\"phase\":")
 }
 
 /// The `done` lines of function `name` in a progress log.

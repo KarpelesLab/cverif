@@ -240,7 +240,7 @@ fn run(obj: &Path, leaks: bool, jobs: usize, args: &[&str], hooks: &[(&str, &str
             previous = elapsed;
             if line.is("phase", "ct") {
                 checks.last_mut().unwrap().push(line);
-            } else {
+            } else if line.get("phase").is_none() {
                 let pair = ordinary.entry(line.get("name").unwrap().to_owned()).or_insert((0, 0));
                 if line.is("event", "start") {
                     pair.0 += 1;

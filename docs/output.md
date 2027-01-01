@@ -178,6 +178,19 @@ It can exclude time waiting for memory. Lines without a worker can repeat
 the time of an earlier check. Summing `ms` can therefore misstate how
 long workers were busy.
 
+To count function results, select `done` events **without** a `phase` field.
+Lines with a `phase` track additional work, including symbol resolution and
+constant-time checks.
+
+When a function name has several possible addresses, cverif first tries
+the candidates. Each trial gets a `start` and a `done` with `"phase":"resolve"`,
+the source function's `name` and the candidate `address`. The `status` on
+`done` describes the trial. A rejected candidate can have a trial mismatch
+without appearing in the final report. Trials for one definition run in
+sequence, even with `-j` greater than one. Parallel trials for different
+definitions include the `worker` name. Serial trials on the main thread
+omit it. Candidates skipped without a trial produce no lines.
+
 Every result of the report has its two lines before that `end`, under the name and the
 address the report gives it: a function, each further copy of a function that the image
 has more than once (`name @ 0x...`), a routine of an assembly file. So the `done` lines
@@ -224,9 +237,8 @@ given secrets, which are written once that check is over, and for a routine of a
 assembly file. A worker whose last `start` line has
 its `done` line was not verifying a function of the log (it was between two of them).
 `N` is at most the `-j` of the run, and less where the system let
-fewer threads start (the run says so on the standard error). Threads of other names verify nothing the log has lines for (see
-[usage.md](usage.md#speed-and-limits)), but those that make checks of constant time
-ahead of their round (below).
+fewer threads start (the run says so on the standard error). Checks made
+ahead of their round use a separate pool of threads (below).
 
 The checks of constant time that are made once the functions are verified (a function
 checked for the secrets its callers give it, in rounds: see

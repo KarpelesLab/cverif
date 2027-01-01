@@ -24,6 +24,10 @@
 //! its round, also one that no worker verified as a function: see [`Progress::settled`]
 //! (#237).
 //!
+//! Trials of ambiguous symbols precede verification. Their lines carry
+//! `"phase":"resolve"` so even a successful trial leaves the final
+//! result's lines to be written (#309).
+//!
 //! The checks of constant time that are made once the functions are verified (the rounds of
 //! `ct_hooks::ct_pass`: a function checked for the secrets its callers give it) have two
 //! lines each as well, as they start and end, which say so (`"phase":"ct"`, with the round
@@ -130,23 +134,32 @@ impl Progress {
     /// The verification of `name` at `addr` starts, on `worker` (see [`Progress::worker`]);
     /// on none where the line is not written by the thread that goes on to verify it.
     pub(super) fn start(&self, name: &str, addr: u32, worker: Option<&str>) {
-        self.start_of(name, addr, None, worker);
+        self.start_of(name, addr, Phase::Function, worker);
     }
 
     /// A check of constant time starts on `worker`: `name` at `addr`, for the secrets it is
     /// given, as `check` says (see [`Check`]).
     pub(super) fn check_start(&self, name: &str, addr: u32, check: Check, worker: Option<&str>) {
-        self.start_of(name, addr, Some(check), worker);
+        self.start_of(name, addr, Phase::Ct(check), worker);
     }
 
-    fn start_of(&self, name: &str, addr: u32, check: Option<Check>, worker: Option<&str>) {
+    /// A trial of one possible address for a function, before binding it.
+    pub(super) fn trial_start(&self, name: &str, addr: u32, worker: Option<&str>) {
+        self.start_of(name, addr, Phase::Resolve, worker);
+    }
+
+    pub(super) fn trial_done(&self, r: &FuncReport, worker: Option<&str>) {
+        self.done_of(r, Phase::Resolve, worker);
+    }
+
+    fn start_of(&self, name: &str, addr: u32, phase: Phase, worker: Option<&str>) {
         if self.on() {
             // (What the `done` line says the function held is of this thread from here.)
             crate::mem::most_from_here();
             let text = format!(
                 "{{\"event\":\"start\",\"name\":{},\"address\":{addr}{}{}{}",
                 crate::explain::json_str(name),
-                phase(check),
+                phase.fields(),
                 worker.map_or_else(String::new, |_| memory_slots()),
                 memory()
             );
@@ -157,13 +170,13 @@ impl Progress {
     /// The verification of a function ended with `r`, on `worker`: the one its `start` line
     /// names.
     pub(super) fn done(&self, r: &FuncReport, worker: Option<&str>) {
-        self.done_of(r, None, worker);
+        self.done_of(r, Phase::Function, worker);
     }
 
     /// The check of constant time whose `start` line says `check` ended with `r`, on
     /// `worker`.  It is no `done` line of the function or copy: see the module's description.
     pub(super) fn check_done(&self, r: &FuncReport, check: Check, worker: Option<&str>) {
-        self.done_of(r, Some(check), worker);
+        self.done_of(r, Phase::Ct(check), worker);
     }
 
     /// A round of the checks of constant time starts (`"event":"round"`): its number, as on
@@ -181,11 +194,11 @@ impl Progress {
         }
     }
 
-    fn done_of(&self, r: &FuncReport, check: Option<Check>, worker: Option<&str>) {
+    fn done_of(&self, r: &FuncReport, phase: Phase, worker: Option<&str>) {
         if self.on() {
             // (A check that was stopped has no result: what its report reads is what the
             // function had found when it was told to stop.)
-            let dropped = check.is_some_and(|c| c.dropped);
+            let dropped = matches!(phase, Phase::Ct(c) if c.dropped);
             let (status, detail) = match dropped {
                 true => ("dropped".to_string(), DROPPED),
                 false => (r.status.label().to_lowercase(), r.status.detail()),
@@ -199,11 +212,15 @@ impl Progress {
                 r.work,
                 r.millis,
                 r.cached,
-                phase(check),
+                phase.fields(),
                 held(worker),
                 memory()
             );
-            self.event(text, worker, check.is_none().then_some((&r.name, r.addr)));
+            self.event(
+                text,
+                worker,
+                matches!(phase, Phase::Function).then_some((&r.name, r.addr)),
+            );
         }
     }
 
@@ -246,14 +263,25 @@ pub(super) struct Check {
 /// The detail of the `done` line of a check that was stopped (see [`Check::dropped`]).
 const DROPPED: &str = "made ahead of its round, which did not come to need it";
 
-/// On the lines of a check of constant time, after the fields the lines of a function have:
-/// that it is one, its round, and whether it was started ahead of it.  Nothing on the lines
-/// of a function.
-fn phase(check: Option<Check>) -> String {
-    check.map_or_else(String::new, |c| {
-        let ahead = if c.ahead { ",\"ahead\":true" } else { "" };
-        format!(",\"phase\":\"ct\",\"round\":{}{ahead}", c.round)
-    })
+/// Only ordinary function results contribute to `Log::done`.
+#[derive(Clone, Copy)]
+enum Phase {
+    Function,
+    Resolve,
+    Ct(Check),
+}
+
+impl Phase {
+    fn fields(self) -> String {
+        match self {
+            Self::Function => String::new(),
+            Self::Resolve => r#","phase":"resolve""#.into(),
+            Self::Ct(c) => {
+                let ahead = if c.ahead { ",\"ahead\":true" } else { "" };
+                format!(",\"phase\":\"ct\",\"round\":{}{ahead}", c.round)
+            }
+        }
+    }
 }
 
 /// On the `done` line of a function that `worker` verified: the most memory its verification
@@ -399,6 +427,29 @@ mod tests {
     #[test]
     fn a_round_without_a_progress_log_skips_the_estimate() {
         Progress(None).round(3, 2, || panic!("looking up times without a log"));
+    }
+
+    #[test]
+    fn a_trial_does_not_settle_a_result_at_the_same_address() {
+        let kept = Kept::default();
+        let log = Progress::to(Box::new(kept.clone()));
+        let r = assembly_report(&Default::default(), "advance", 64, Status::Proved, &[]).report;
+        log.trial_start(&r.name, r.addr, None);
+        log.trial_done(&r, None);
+        log.settled(&r);
+        log.settled(&r);
+        log.end();
+        let text = kept.without_times();
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 5, "{text}");
+        assert_eq!(
+            lines[0],
+            r#"{"event":"start","name":"advance","address":64,"phase":"resolve"}"#
+        );
+        assert!(lines[1].ends_with(r#","phase":"resolve"}"#), "{text}");
+        assert_eq!(lines[2], r#"{"event":"start","name":"advance","address":64}"#);
+        assert_eq!(lines[3], lines[1].replace(r#","phase":"resolve""#, ""));
+        assert_eq!(lines[4], r#"{"event":"end"}"#);
     }
 
     /// A result that no worker verified has its two lines once, without a worker: not again

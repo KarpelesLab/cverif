@@ -21546,7 +21546,13 @@ fn verify_clone_trials(prog: &Program, image: &Image, env: &CEnv, fid: u32, opts
 ///
 /// Return the remaining possible addresses for initialised pointers. The
 /// pairing used to verify bodies need not establish pointer identity.
-fn resolve_ambiguous(prog: &Program, image: &Image, env: &mut CEnv, opts: &Options) -> HashMap<u32, Vec<u32>> {
+fn resolve_ambiguous(
+    prog: &Program,
+    image: &Image,
+    env: &mut CEnv,
+    opts: &Options,
+    progress: &progress::Progress,
+) -> HashMap<u32, Vec<u32>> {
     // Leave the candidates unbound. Source coverage still needs to know
     // that these definitions may have code in the image (#282).
     if !env.ambiguous.is_empty() && only_independent_leaves(prog, image, env, opts) {
@@ -21580,6 +21586,7 @@ fn resolve_ambiguous(prog: &Program, image: &Image, env: &mut CEnv, opts: &Optio
         // A single assembly definition names every exact copy. A changed
         // instruction must get a verdict too, as with a standalone .s file.
         let all_asm = f.asm.is_some() && unique(*fid);
+        let worker = progress.worker();
         for &a in cands {
             if all_asm
                 && image
@@ -21590,12 +21597,14 @@ fn resolve_ambiguous(prog: &Program, image: &Image, env: &mut CEnv, opts: &Optio
                 open.push(a);
                 continue;
             }
+            progress.trial_start(&f.name, a, worker.as_deref());
             let o = if let Some(text) = &f.asm {
                 assembly_body(image, &f.name, a, text)
             } else {
                 env.func_addr[*fid as usize] = Some(a);
                 verify_function(prog, image, env, *fid, &trial)
             };
+            progress.trial_done(&o.report, worker.as_deref());
             match o.report.status {
                 Status::Proved => ok.push(a),
                 Status::Bounded(_) if o.report.paths > 0 => ok.push(a),
@@ -22876,7 +22885,8 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     env.veneers
         .retain(|at, _| !env.addr_to_func.contains_key(at) && !env.copies.contains_key(at));
     crate::timing::mark("source environment");
-    let mut uncertain = resolve_ambiguous(prog, image, &mut env, opts);
+    let progress = progress::Progress::open(opts.progress.as_deref());
+    let mut uncertain = resolve_ambiguous(prog, image, &mut env, opts, &progress);
     aliases(prog, image, &mut env);
     several_addresses(prog, image, &mut env, &mut uncertain);
     for &(fid, addr) in &preset.funcs {
@@ -23216,7 +23226,6 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         })
     };
     let fair_share = || share_until(*queue_end.lock().unwrap());
-    let progress = progress::Progress::open(opts.progress.as_deref());
     // (A routine written in assembly: compared with its text, which costs nothing.)
     let assembly = |env: &CEnv, fid: u32| {
         let (Some(text), Some(addr)) = (&prog.funcs[fid as usize].asm, env.func_addr[fid as usize]) else {
@@ -25697,7 +25706,8 @@ mod tests {
         let mut env = CEnv::new(&prog, &image);
         let pending = env.ambiguous.clone();
         assert_eq!(pending.len(), 1);
-        assert!(resolve_ambiguous(&prog, &image, &mut env, &opts).is_empty());
+        let progress = super::progress::Progress::open(None);
+        assert!(resolve_ambiguous(&prog, &image, &mut env, &opts, &progress).is_empty());
         assert_eq!(env.ambiguous, pending);
         assert_eq!(env.func_addr[pending[0].0 as usize], None);
         let result = verify(&prog, &image, &opts);
@@ -25706,7 +25716,7 @@ mod tests {
         assert!(result.src_no_code.is_empty());
 
         opts.only = vec!["caller".into()];
-        resolve_ambiguous(&prog, &image, &mut env, &opts);
+        resolve_ambiguous(&prog, &image, &mut env, &opts, &progress);
         assert!(env.ambiguous.is_empty());
         assert_eq!(env.copies.get(&0x1008), Some(&pending[0].0));
         let result = verify(&prog, &image, &opts);

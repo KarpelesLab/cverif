@@ -1291,7 +1291,9 @@ not a guarantee: the reading of the sources cannot be given up, and only this
 process's memory is counted).
 
 `--progress <file>` logs each function's start and completion as JSON lines
-(`-` for standard error). The `elapsed_ms` timestamp uses one monotonic clock
+(`-` for standard error). Trials of candidate addresses for ambiguous symbols
+appear first with `"phase":"resolve"`. Count only `done` events without a
+`phase` field for function results. The `elapsed_ms` timestamp uses one monotonic clock
 across workers and placements. If a run stops early, the log shows which
 functions finished and which were still running. See the
 [progress log format](output.md#progress-log).

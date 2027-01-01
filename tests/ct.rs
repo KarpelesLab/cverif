@@ -3483,14 +3483,13 @@ fn deadline_summary(r: &Report) -> Vec<String> {
 
 /// The names of a progress log's events of one kind, in the order they were written, up to
 /// the first `end` (the functions are verified again for another reading of the source).
-/// Of the functions, that is: the lines that each check of constant time has beside those
-/// (`"phase":"ct"`, issue #267; see `ct_rounds.rs`) are not theirs.
+/// Count only function results. Trials and constant-time checks have a phase.
 fn logged(log: &Path, event: &str) -> Vec<String> {
     let text = std::fs::read_to_string(log).unwrap();
     let key = format!("{{\"event\":\"{event}\",\"name\":\"");
     (text.lines())
         .take_while(|l| !l.starts_with("{\"event\":\"end\""))
-        .filter(|l| !l.contains(",\"phase\":\"ct\","))
+        .filter(|l| !l.contains(",\"phase\":"))
         .filter_map(|l| l.strip_prefix(key.as_str()))
         .map(|l| l.split('"').next().unwrap().to_string())
         .collect()
