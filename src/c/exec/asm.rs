@@ -990,43 +990,47 @@ fn const_operand(e: &Expr) -> Option<i64> {
 /// Statements of an asm text whose instructions are all ordinary (data processing, loads,
 /// stores, branches inside the text) and could therefore be written in C.  Returns the
 /// instructions' mnemonics, or None if the text has system instructions, touches sp/lr/pc,
-/// or cannot be assembled.
+/// depends on implicit register inputs, or cannot be assembled.
 pub fn ordinary_mnemonics(a: &Asm, t: Target) -> Option<Vec<String>> {
-    // Operands get arbitrary distinct low registers and immediates their value if known
-    // (a non-constant immediate makes no difference to the kind of instruction).
-    let mut ops = Vec::new();
-    let mut next = 0u8;
-    for o in a.outputs.iter().chain(&a.inputs) {
+    // Never let an arbitrary placeholder for a C input supply the value of
+    // a register named in the text. Reserve local register variables too.
+    let mut used = 0u16;
+    for r in a
+        .template
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter_map(tasm::reg_of)
+        .chain(a.outputs.iter().chain(&a.inputs).filter_map(|o| o.reg))
+    {
+        used |= 1 << r;
+    }
+    let mut defined = 0u16;
+    let mut ops: Vec<Operand> = Vec::new();
+    for (k, o) in a.outputs.iter().chain(&a.inputs).enumerate() {
         let cl = class(&o.constraint).ok()?;
         let reg = match cl {
-            Class::Imm | Class::VReg { .. } => None,
-            _ => {
-                let r = o.reg.unwrap_or_else(|| {
-                    next += 1;
-                    (next - 1) % 8
-                });
+            Class::Imm => None,
+            Class::VReg { .. } => return None,
+            Class::Tied(n) => Some(ops.get(n)?.reg?),
+            Class::Reg | Class::Mem => {
+                let r = o.reg.or_else(|| (0..13).find(|r| used & (1 << r) == 0))?;
+                used |= 1 << r;
                 Some(r)
             }
         };
-        let vreg = matches!(cl, Class::VReg { .. }).then(|| {
-            next += 1;
-            FReg::Any((next - 1) % 8)
-        });
-        let imm = match &o.expr.kind {
-            EK::Const(c) => *c as i64,
-            EK::Cast(x) => match x.kind {
-                EK::Const(c) => c as i64,
-                _ => 1,
-            },
-            _ => 1,
-        };
+        // Memory operands supply their address even for a write-only output.
+        if let Some(r) = reg
+            && (k >= a.outputs.len() || o.constraint.starts_with('+') || cl == Class::Mem)
+        {
+            defined |= 1 << r;
+        }
         ops.push(Operand {
             class: cl,
             reg,
-            imm,
+            imm: const_operand(&o.expr).unwrap_or(1),
             high: false,
             low: false,
-            vreg,
+            vreg: None,
         });
     }
     let text = if a.basic {
@@ -1048,11 +1052,25 @@ pub fn ordinary_mnemonics(a: &Asm, t: Target) -> Option<Vec<String>> {
         return None;
     }
     let code = tasm::assemble(&stmts, ASM_BASE, t, &|_| None).ok()?;
+    let mut straight_line = true;
     for &(addr, _, _) in &code.insns {
         let o = (addr - ASM_BASE) as usize;
         let op = decode(&code.bytes[o..], addr, false)?.op;
         if check_insn(&op, ASM_BASE, code.end).ok()? != Kind::Ordinary {
             return None;
+        }
+        let (reads, writes) = tasm::regs_of(&op)?;
+        if reads & !defined != 0 {
+            return None;
+        }
+        // A scratch register written before use needs no C input. After a
+        // branch or an IT instruction the write might have been skipped.
+        straight_line &= !matches!(
+            op,
+            Op::It { .. } | Op::B { .. } | Op::Cbz { .. } | Op::TableBranch { .. }
+        );
+        if straight_line {
+            defined |= writes;
         }
     }
     Some(names)

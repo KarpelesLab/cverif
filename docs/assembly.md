@@ -498,6 +498,9 @@ An `asm` statement of a verified function (or of a function it calls) whose
 instructions are all ordinary data processing, loads and stores is reported as `ASM-LINT`,
 with the C or builtin to use instead when the statement is a known idiom (`rev` →
 `__builtin_bswap32`, `clz`, `rbit`, `ssat`/`usat` → a clamp, `ubfx` → shifts and masks, ...).
+The lint skips statements that depend on implicit register inputs. For example,
+`mov %0, r9` reads a value that plain C arithmetic cannot supply. A scratch
+register written by the statement before it is read still allows a suggestion.
 The summary line counts them and the JSON report lists them under `"asm_lints"` (`file`,
 `line`, `function`, `instructions`, `suggestion`). The lint does not change the score.
 

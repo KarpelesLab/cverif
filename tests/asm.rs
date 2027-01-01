@@ -739,6 +739,55 @@ void after_call(uint32_t top) { opaque(); __set_PSP(top); }
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Issue #310. Reading a register supplied by the environment cannot be
+/// expressed as plain C arithmetic. A C operand or a scratch register
+/// written inside the statement, on the other hand, can be.
+#[test]
+fn asm_lint_needs_explicit_inputs() {
+    for reg in ["r9", "R9", "sb"] {
+        let src = format!(
+            r#"unsigned f(void) {{
+            unsigned out;
+            __asm__ volatile("mov %0, {reg}" : "=r"(out));
+            return out;
+        }}"#
+        );
+        let r = report_of(&src, &[0x4648, 0x4770]); // mov r0, r9; bx lr
+        assert!(r.asm_lints.is_empty(), "{src}: {:?}", r.asm_lints);
+    }
+    for (text, code) in [
+        // r1 would coincide with a placeholder for the C input.
+        ("mov %0, r1", &[0x4608, 0x4770][..]),
+        ("add %0, %1, r9", &[0x4448, 0x4770]),
+        // The branch can skip the write to r3.
+        (
+            "cbz %1, 1f; mov r3, %1; 1: mov %0, r3",
+            &[0xb100, 0x4603, 0x4618, 0x4770],
+        ),
+    ] {
+        let src = format!(
+            r#"unsigned f(unsigned x) {{
+            unsigned out;
+            __asm__("{text}" : "=r"(out) : "r"(x) : "r3");
+            return out;
+        }}"#
+        );
+        let r = report_of(&src, code);
+        assert!(r.asm_lints.is_empty(), "{src}: {:?}", r.asm_lints);
+    }
+    for asm in [
+        r#""mov %0, %1" : "=r"(out) : "r"(x)"#,
+        r#""mov r3, %1; mov %0, r3" : "=r"(out) : "r"(x) : "r3""#,
+        r#""mov %0, %0" : "=r"(out) : "0"(x)"#,
+        r#""mov %0, %0" : "+r"(out)"#,
+    ] {
+        let src = format!("unsigned f(unsigned x) {{ unsigned out = x; __asm__({asm}); return out; }}");
+        let r = report_of(&src, &[0x4600, 0x4770]); // mov r0, r0; bx lr
+        assert_eq!(r.funcs[0].status, Status::Proved, "{src}");
+        assert_eq!(r.asm_lints.len(), 1, "{src}");
+    }
+}
+
 /// The JSON report carries the lint and the identity note.
 #[test]
 fn json_has_lints_and_notes() {
@@ -1796,15 +1845,19 @@ fn a_call_passes_a_file_scope_register_on() {
     }
 }
 
-/// The verdict on the one function of `source`, against the Thumb-2 code `code` at 0x8000.
-fn status_of(source: &str, code: &[u16]) -> Status {
+/// The report on the one function of `source`, against the Thumb-2 code `code` at 0x8000.
+fn report_of(source: &str, code: &[u16]) -> Report {
     let bytes: Vec<_> = code.iter().flat_map(|x| x.to_le_bytes()).collect();
     let mut image = Image::from_raw(&bytes, 0x8000, "00008000 T f\n").unwrap();
     image.profile = image.profile.declared(Some("cortex-m3"), None).unwrap();
     let p = cverif::c::parse_text("f.c", source, &cverif::c::Options::for_image(&image)).unwrap();
-    let mut r = verify(&p, &image, &Options::default());
+    let r = verify(&p, &image, &Options::default());
     assert_eq!(r.funcs.len(), 1, "{source}\n{}", describe(&r));
-    r.funcs.remove(0).status
+    r
+}
+
+fn status_of(source: &str, code: &[u16]) -> Status {
+    report_of(source, code).funcs.remove(0).status
 }
 
 /// A literal load of a naked function compared by identity: of a value of 16 bits that no
