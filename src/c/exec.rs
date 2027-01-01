@@ -8662,12 +8662,6 @@ impl<'a> CExec<'a> {
                 continue;
             }
             if e.dyn_size.is_none() && size > e.size {
-                // The access cannot fit anywhere inside this local. The
-                // other possibility below still applies to the entire
-                // range, including a copy starting just before it (#308).
-                if e.size != 0 {
-                    self.assume_disjoint(ctx, addr, size, e.base, e.size)?;
-                }
                 continue;
             }
             // Where the access was computed from a root by going forward a known number of
@@ -14829,6 +14823,30 @@ impl<'a> CExec<'a> {
                         self.range_in_object(ctx, dst, nk)?;
                         if &*f.name != "memset" {
                             self.range_in_object(ctx, vals[1].0, nk)?;
+                        }
+                        // For a copy into a private local, the library model
+                        // must establish separation before the binary has
+                        // given the destination a slot (#308). A source read
+                        // too large for an exposed local must miss it entirely
+                        // (C11 7.24.1p1). whole_object_access leaves these
+                        // cases open in general, notably for writes through
+                        // a pointer a callee returned.
+                        let src = vals[1].0;
+                        if &*f.name == "memcpy"
+                            && ctx.tm.width(src) == 32
+                            && ctx.region(src).is_none()
+                            && let Some(base) = ctx.region(dst)
+                            && !self.mem.exposed.iter().any(|e| e.base == base)
+                        {
+                            for e in &self.mem.exposed {
+                                if e.dyn_size.is_none()
+                                    && e.size > 0
+                                    && u64::from(e.size) < n
+                                    && ctx.may_point_into(src, e)
+                                {
+                                    self.assume_disjoint(ctx, src, n as u32, e.base, e.size)?;
+                                }
+                            }
                         }
                         // (Neither wraps around the end of the address space, as no object
                         // does: the library's contract has it, `verify::qualify`, like a
