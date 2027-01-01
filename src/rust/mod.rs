@@ -946,17 +946,19 @@ impl<'a> Export<'a> {
         }
         // What a refusal says of a name that the build has a crate of
         // procedural macros under.
-        let procedural = |refusal: String, root: Option<&str>| match root
+        let procedural = |refusal: String, root: Option<&str>, derive: bool| match root
             .zip(opts)
             .and_then(|(root, opts)| macros::procedural(opts, root))
         {
             Some(why) => format!("{refusal}: {why}"),
+            None if derive => format!("{refusal}{}", opts.map(Options::expansion_hint).unwrap_or_default()),
             None => refusal,
         };
         if attr.peek() == "::" {
             return Err(procedural(
                 format!("unsupported attribute path '{key}::...'"),
                 Some(key),
+                false,
             ));
         }
         match key {
@@ -1062,7 +1064,7 @@ impl<'a> Export<'a> {
                     }
                     let root = path.trim_start_matches("::").split_once("::").map(|(root, _)| root);
                     if absolute && !matches!(root, Some("core" | "std")) || !derive::builtin(name) {
-                        return Err(procedural(format!("unexpanded Rust derive '{path}'"), root));
+                        return Err(procedural(format!("unexpanded Rust derive '{path}'"), root, true));
                     }
                     self.derives.push(path);
                     if !args.eat(",") {

@@ -17,8 +17,12 @@ pub(super) fn refusal(name: &str, line: u32) -> String {
 /// where the messages of Cargo say so. Such a macro is a program that
 /// the compiler runs. Its output requires a separately supplied expansion.
 pub(in crate::rust) fn procedural(opts: &Options, root: &str) -> Option<String> {
-    (opts.proc_macro_dependencies.contains_key(root))
-        .then(|| format!("the build has the procedural macro crate '{root}', and a procedural macro cannot be read"))
+    opts.proc_macro_dependencies.contains_key(root).then(|| {
+        format!(
+            "the build has the procedural macro crate '{root}', and a procedural macro cannot be read{}",
+            opts.expansion_hint()
+        )
+    })
 }
 
 /// What is known of a macro that was not found, for a refusal: the crate

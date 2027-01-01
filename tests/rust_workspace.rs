@@ -2274,6 +2274,14 @@ fn expanded_roots_select_exactly_one_cargo_instance() {
         None,
     )
     .unwrap();
+    fs::write(&first, "#[derive(Generated)] struct Data;").unwrap();
+    let refusal = cverif::c::parse_files(std::slice::from_ref(&first), &opts)
+        .err()
+        .unwrap();
+    assert!(
+        refusal.contains("matching expansion of 'widget_p1' with --rust-expanded"),
+        "{refusal}"
+    );
     let targets = &mut opts.rust_targets;
     assert!(use_expanded(targets, "missing", &printed).is_err());
     assert!(
@@ -2299,6 +2307,12 @@ fn expanded_roots_select_exactly_one_cargo_instance() {
     // compiles both libraries with --crate-name widget.
     fs::write(&second, "pub fn step() -> u32 { 2 }").unwrap();
     let paths = [expanded, second];
+    fs::write(&printed, format!("{PRELUDE}#[derive(Generated)] struct Data;")).unwrap();
+    let refusal = cverif::c::parse_files(&paths, &opts).err().unwrap();
+    assert!(
+        refusal.contains("unexpanded Rust derive") && !refusal.contains("--rust-expanded"),
+        "{refusal}"
+    );
     let source = |name: &str| {
         let attr = format!(r#"#![crate_name = "{name}"]"#);
         format!(

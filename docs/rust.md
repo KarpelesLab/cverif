@@ -340,6 +340,35 @@ the original crate and the expansion from positional sources.
 An unreadable expansion stops the run. This option is unavailable
 with `--compare`.
 
+### Checking crate loading on BitBox02
+
+For a Cargo build of BitBox02 9.30.0 with Rust 1.96.0 targeting
+`thumbv7em-none-eabi`, cverif read 35 of the 36 crate roots listed in
+[#264](https://github.com/KarpelesLab/cverif/issues/264) directly,
+including `bitbox02_rust_c`. The remaining crate, `bip39`, used a
+procedural derive. Two more crates in this build needed expansions too.
+For each warning, supply the expansion of the crate **using** the derive.
+For example, `bitbox_proto` uses `::prost::Message`, so supply the
+expansion of `bitbox_proto`.
+
+With the build records, target configuration and saved expansions in
+the current directory, this command checked one exported function in
+the linked object.
+
+```sh
+cverif bitbox.o --cargo-messages messages.jsonl --cargo-metadata metadata.json \
+    --cargo-crate bitbox02_rust_c --rust-cfg bb.cfg --rust-panic-abort \
+    --rust-expanded bitbox_proto=bitbox_proto.expanded.rs \
+    --rust-expanded bip39=bip39.expanded.rs \
+    --rust-expanded bip32_ed25519=bip32_ed25519.expanded.rs \
+    --only rust_util_bytes
+```
+
+With those inputs, cverif skipped no crate roots and reported `PROVED`
+for `rust_util_bytes`. The selection limits function verification to
+that entry point. Other functions can still require layout information,
+and the report lists unverified static initializers as `DATA-UNVERIF`.
+
 ## Attributes for tools and tests
 
 `#[rustfmt::skip]` informs a formatter, and the attributes of the

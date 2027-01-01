@@ -2968,6 +2968,26 @@ fn a_refusal_for_a_macro_says_where_the_macro_is_from() {
         let message = check(&format!("{function} {text}")).unwrap_err();
         assert!(message.ends_with(&format!("{what}: {procedural}")), "{text}: {message}");
     }
+    // With a known edition, the expansion belongs to the consuming
+    // crate, including for derives imported by name or re-exported.
+    let with_edition = stream
+        .each_ref()
+        .map(|s| s.replace(r#""kind":["#, r#""edition":"2021","kind":["#));
+    for usage in [
+        "pm::make!(Guard);",
+        "#[pm::attach] pub fn g() {}",
+        "#[derive(pm::Thing)] pub struct Other;",
+        "#[derive(Thing)] pub struct Other;",
+        "#[derive(::dep::Thing)] pub struct Other;",
+    ] {
+        let source = format!("{function} {usage}");
+        let sources = [(&*main, source.as_str()), (&*lib, library), (&*pm, "")];
+        let message = cargo_status("macro-origin", &with_edition, graph, &sources).unwrap_err();
+        assert!(
+            message.contains("matching expansion of 'firmware' with --rust-expanded"),
+            "{usage}: {message}"
+        );
+    }
     let missing = check(&format!("{function} pub fn g() {{ dep::missing!(Guard); }}")).unwrap_err();
     assert!(
         missing.ends_with(

@@ -33,6 +33,22 @@ impl Target {
     }
 }
 
+impl Options {
+    /// A derive may be re-exported or imported under a bare name. The
+    /// expansion we need is always the crate *using* it. Only suggest
+    /// this where use_expanded can accept a file for the crate.
+    pub(super) fn expansion_hint(&self) -> String {
+        if self.cargo
+            && self.edition.is_some()
+            && self.expanded_from.is_none()
+            && let Some(name) = self.instance.as_ref().or(self.crate_name.as_ref())
+        {
+            return format!(". Supply the matching expansion of '{name}' with --rust-expanded (see docs/rust.md)");
+        }
+        String::new()
+    }
+}
+
 /// Check a saved `rustc -Zunpretty=expanded` file as the source of one
 /// selected crate. Apply after graph resolution and before collecting paths.
 /// Select by crate name, instance name or the original Cargo root's .rs path.
