@@ -133,10 +133,12 @@ The SAT solver checks both sides of the trail cut before backtracking. Conflict
 analysis stops if a clause uses a level above the current one or if it would
 resolve past the start of that level. These checks run in release builds too.
 The function becomes INCONCLUSIVE with a description of the broken state.
-With `CVERIF_SAT_RECORD=<dir>` every
-solver records the calls made to it and writes them to `<dir>` when that check fails
-or when the solver is dropped during panic unwinding. With `CVERIF_SAT_RECORD_ALL`
-as well, every solver's record is written when it is dropped.
+With `CVERIF_SAT_RECORD=<dir>` each solver records its calls, including the one
+that triggers a failed state check. It saves them in `<dir>` when a check fails
+or when the solver is dropped during panic unwinding. If the caller catches
+a panic in a search or unit propagation, dropping the solver later also saves
+the record. With `CVERIF_SAT_RECORD_ALL` as well, every solver saves its
+record on drop.
 `CVERIF_SAT_REPLAY=<file> cargo test --release --lib replay_a_record` replays a record
 with the solver's whole state checked at every step. The solver is deterministic
 given its calls: a failure the replay does not reproduce did not come from the calls.

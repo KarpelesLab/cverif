@@ -513,8 +513,8 @@ pub struct Solver {
 }
 
 /// Debugging aid: with `CVERIF_SAT_RECORD` set to a directory, every solver records the calls
-/// made to it. Conflict analysis saves them before reporting a broken state. If another
-/// panic unwinds past the solver, its destructor saves the same information for replay.
+/// made to it. Conflict analysis saves them before reporting a broken state. The solver
+/// also saves them on drop if a call unwound or a panic unwinds past the solver.
 #[derive(Default)]
 struct Record {
     /// Cleared on the first save so unwinding does not write the same record twice.
@@ -651,12 +651,19 @@ impl Record {
     }
 }
 
-/// With `CVERIF_SAT_RECORD_ALL` as well: every solver's record is written when it goes.
-impl Drop for Record {
+impl Drop for Solver {
     fn drop(&mut self) {
+        let Some(record) = &mut self.record else {
+            return;
+        };
+        // A caller can catch a panic and drop us later, when the thread
+        // is no longer unwinding but the interrupted call is still marked.
         static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if std::thread::panicking() || *ALL.get_or_init(|| std::env::var_os("CVERIF_SAT_RECORD_ALL").is_some()) {
-            self.save();
+        if self.in_call
+            || std::thread::panicking()
+            || *ALL.get_or_init(|| std::env::var_os("CVERIF_SAT_RECORD_ALL").is_some())
+        {
+            record.save();
         }
     }
 }
@@ -2613,6 +2620,15 @@ impl Solver {
     pub fn solve(&mut self, assumptions: &[Lit], max_conflicts: u64) -> SatResult {
         self.usable();
         self.in_call = true;
+        if !self.focused
+            && let Some(r) = &mut self.record
+        {
+            r.op(
+                Record::SOLVE,
+                &[max_conflicts, self.prop_limit],
+                assumptions.iter().map(|l| l.0),
+            );
+        }
         if self.check {
             self.checked("before");
         }
@@ -2627,15 +2643,6 @@ impl Solver {
     /// `solve`, which watches that the call comes to its end (see `usable`).
     fn solve_at_level_0(&mut self, assumptions: &[Lit], max_conflicts: u64) -> SatResult {
         debug_assert_eq!(self.decision_level(), 0);
-        if !self.focused
-            && let Some(r) = &mut self.record
-        {
-            r.op(
-                Record::SOLVE,
-                &[max_conflicts, self.prop_limit],
-                assumptions.iter().map(|l| l.0),
-            );
-        }
         self.final_id = 0;
         self.core.clear();
         if !self.ok {
@@ -4519,19 +4526,26 @@ mod tests {
     fn a_checked_solver_reports_a_broken_state_at_the_next_solve() {
         let mut s = Solver::new();
         s.check = true;
+        s.record = Some(Box::default());
         s.add_clause(&[pos(0), pos(1), pos(2)]);
         s.add_clause(&[neg(0), pos(1), neg(2)]);
         assert_eq!(s.solve(&[neg(1)], NO_LIMIT), SatResult::Sat);
         let i = s.watches.iter().position(|ws| !ws.is_empty()).expect("a watcher");
         let twice = s.watches[i][0];
         s.watches[i].push(twice);
-        let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.solve(&[neg(1)], NO_LIMIT)))
-            .expect_err("the state is checked");
+        let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            s.solve(&[neg(0), neg(1), neg(2)], NO_LIMIT)
+        }))
+        .expect_err("the state is checked");
         let e = e.downcast_ref::<String>().expect("a message");
         assert!(
             e.contains("the state of the solver is broken before a solve") && e.contains("unexpected watch of"),
             "{e}"
         );
+        // The record includes the call that triggered the check. The
+        // duplicate watcher was injected outside the recorded calls.
+        let (_, answers) = Record::replay(&s.record.as_ref().unwrap().ops, true);
+        assert_eq!(answers, [SatResult::Sat, SatResult::Unsat]);
     }
 
     /// How a word of `Words` is computed from the words before it.
@@ -5058,6 +5072,35 @@ mod tests {
         let answers = (replay_file(first), replay_file(second));
         std::fs::remove_dir_all(dir).unwrap();
         assert_eq!(answers, (vec![SatResult::Unsat], vec![SatResult::Sat]));
+    }
+
+    #[test]
+    fn record_saved_after_catching_a_focused_search_panic() {
+        let dir = std::env::temp_dir().join(format!("cverif-sat-caught-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut s = Solver::new();
+        s.record = Some(Box::new(Record {
+            dir: Some(dir.clone()),
+            ops: Vec::new(),
+        }));
+        s.add_clause(&[neg(0), pos(1)]);
+        s.add_clause(&[neg(0), neg(1)]);
+        s.prop_limit = 0;
+        assert_eq!(s.solve_focused(&[], NO_LIMIT, &[0]), SatResult::Unknown);
+        s.prop_limit = NO_LIMIT;
+        s.unwind_at = Some(1);
+        let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            s.solve_focused(&[pos(0)], NO_LIMIT, &[0, 1])
+        }));
+        assert!(error.is_err() && s.in_call);
+        // The caller catches the interruption and drops the solver normally.
+        drop(s);
+        let answers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|f| replay_file(f.unwrap().path()))
+            .collect();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(answers, [vec![SatResult::Unknown, SatResult::Unsat]]);
     }
 
     #[test]
