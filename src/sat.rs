@@ -536,6 +536,8 @@ impl Record {
     const CLOCK: u32 = 7;
     /// The number of variables created with the opposite phase by the independent checker.
     const CHECK_VARS: u32 = 8;
+    /// Release proof steps at the same point in replay as in the recorded search.
+    const TAKE_PROOF: u32 = 9;
 
     fn start() -> Option<Box<Record>> {
         static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
@@ -644,6 +646,9 @@ impl Record {
                 Self::CHECKING => s.enable_checking(),
                 Self::CHECK_VARS => s.add_check_vars(items(&mut i)[0]),
                 Self::PROOF => s.enable_proof(),
+                Self::TAKE_PROOF => {
+                    s.take_proof();
+                }
                 _ => panic!("bad record"),
             }
         }
@@ -2215,6 +2220,11 @@ impl Solver {
     /// The proof steps recorded since the previous call.
     pub fn take_proof(&mut self) -> Trace {
         self.usable();
+        if self.proof.is_some()
+            && let Some(r) = &mut self.record
+        {
+            r.ops.push(Record::TAKE_PROOF);
+        }
         self.proof.as_mut().map(std::mem::take).unwrap_or_default()
     }
 
@@ -4999,6 +5009,32 @@ mod tests {
             assert_eq!(answers, replayed, "seed {seed}");
             assert_eq!(s.stats(), r.stats(), "seed {seed}");
         }
+    }
+
+    #[test]
+    fn proof_drains_replay_across_focused_stops() {
+        let mut s = Solver::new();
+        s.record = Some(Box::default());
+        s.enable_proof();
+        s.add_clause(&[neg(0), pos(1)]);
+        s.add_clause(&[neg(0), neg(1)]);
+        // Stop just after learning a unit and consume that part of the proof.
+        s.clock_at = Some(1);
+        assert_eq!(s.solve_focused(&[pos(0)], NO_LIMIT, &[0, 1]), SatResult::Unknown);
+        assert!(!s.take_proof().is_empty());
+        s.add_clause(&[neg(2), pos(3)]);
+        s.add_clause(&[neg(2), neg(3)]);
+        assert_eq!(s.solve_focused(&[pos(2)], 1, &[2, 3]), SatResult::Unknown);
+        assert_eq!(s.solve(&[pos(2)], NO_LIMIT), SatResult::Unsat);
+
+        let (mut replayed, answers) = Record::replay(&s.record.as_ref().unwrap().ops, true);
+        assert_eq!(answers, [SatResult::Unknown, SatResult::Unknown, SatResult::Unsat]);
+        assert_eq!(s.stats(), replayed.stats());
+        assert_eq!(s.trail, replayed.trail);
+        let remaining = s.take_proof();
+        let replay = replayed.take_proof();
+        assert_eq!(remaining.len(), replay.len());
+        assert!(remaining.steps().eq(replay.steps()));
     }
 
     #[test]
