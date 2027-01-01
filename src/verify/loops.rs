@@ -7531,60 +7531,61 @@ fn compared_inputs(ctx: &Ctx, condition: T, first: T, second: T) -> Option<(T, T
         .find(|&(a, b)| origin(first) == origin(a) && origin(second) == origin(b))
 }
 
+/// Whether an input fact mentions a call result, or None if it depends on
+/// anything other than the inputs and call results. Classify it in the same
+/// walk that checks its leaves: a shared term may have exponentially many
+/// paths to it (#299).
+fn input_fact_returns(ctx: &Ctx, entry: &HashSet<T>, fact: T) -> Option<bool> {
+    let mut seen = HashSet::new();
+    let mut stack = vec![fact];
+    let mut returned = false;
+    while let Some(x) = stack.pop() {
+        if !seen.insert(x) {
+            continue;
+        }
+        let node = ctx.tm.node(x);
+        match node {
+            // A result of a call in the segment the relation was guessed
+            // from is an unknown the relation may mention (see `Lazy`).
+            Node::Sym(id) if !entry.contains(&x) => {
+                if !ctx.tm.sym_name(*id).starts_with("ret") {
+                    return None;
+                }
+                returned = true;
+            }
+            // A load through a pointer loaded in turn may be a step of a
+            // walk down a list. A flag at an address computed from entry
+            // registers alone can be an input.
+            Node::Load(m, a) if *m != 0 || (ctx.tm.as_const(*a).is_none() && has_load(ctx, *a)) => {
+                return None;
+            }
+            _ => {}
+        }
+        crate::bv::Prover::push_children(node, &mut stack);
+    }
+    Some(returned)
+}
+
 fn input_facts(ctx: &Ctx, job: &Job, ex: &Explored, at: &CutSnap) -> Vec<(T, bool)> {
-    use crate::term::Node;
     let mut entry: HashSet<T> = job.regs.iter().chain(job.fregs.iter()).copied().collect();
     entry.extend(job.args.iter().copied());
     entry.extend(job.stack_args.iter().map(|a| a.1));
     entry.insert(job.lr0);
-    let only_inputs = |t: T| {
-        let mut seen: HashSet<T> = HashSet::new();
-        let mut stack = vec![t];
-        while let Some(x) = stack.pop() {
-            if !seen.insert(x) {
-                continue;
-            }
-            match ctx.tm.node(x) {
-                // (or the value a call returned, in the segment the relation was guessed
-                // from: an unknown the relation may mention, see `Lazy`; a `bool` is 0 or 1)
-                Node::Sym(id) if !entry.contains(&x) && !ctx.tm.sym_name(*id).starts_with("ret") => return false,
-                // (a load through a pointer loaded in turn is mostly a step of a walk the
-                // path made, along a list, say, which other paths make further; one at an
-                // address computed from the entry registers alone, a flag of the object a
-                // parameter points to that the code before the loop tested, is not)
-                Node::Load(m, a) if *m != 0 || (ctx.tm.as_const(*a).is_none() && has_load(ctx, *a)) => {
-                    return false;
-                }
-                _ => {}
-            }
-            crate::bv::Prover::push_children(ctx.tm.node(x), &mut stack);
-        }
-        true
-    };
     // (what the path knew when the source arrived, not what it learnt later on)
     let (pcs, ubs) = at.known;
     let ub = ex.pc_len..ex.known.len();
     let arrived = (ex.known.iter().take(pcs.min(ex.pc_len))).chain(ex.known[ub].iter().take(ubs));
     let mut out: Vec<(T, bool)> = Vec::new();
     // (Those about the values calls returned have a quota of their own: a `_Bool` is 0 or 1.)
-    let returned = |t: T| {
-        let mut stack = vec![t];
-        while let Some(x) = stack.pop() {
-            if let Node::Sym(id) = ctx.tm.node(x)
-                && !entry.contains(&x)
-            {
-                return ctx.tm.sym_name(*id).starts_with("ret");
-            }
-            crate::bv::Prover::push_children(ctx.tm.node(x), &mut stack);
-        }
-        false
-    };
     let (mut plain, mut rets) = (0, 0);
     for &f in arrived {
-        if ctx.tm.width(f) != 1 || ctx.tm.as_const(f).is_some() || out.iter().any(|o| o.0 == f) || !only_inputs(f) {
+        if ctx.tm.width(f) != 1 || ctx.tm.as_const(f).is_some() || out.iter().any(|o| o.0 == f) {
             continue;
         }
-        let quota = if returned(f) { &mut rets } else { &mut plain };
+        let Some(returned) = input_fact_returns(ctx, &entry, f) else {
+            continue;
+        };
+        let quota = if returned { &mut rets } else { &mut plain };
         if *quota >= INPUT_FACTS {
             continue;
         }
@@ -16072,6 +16073,32 @@ fn prove_loops(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_facts_classify_shared_terms_once() {
+        let mut ctx = Ctx::new(Limits::default());
+        let x = ctx.tm.sym("r0", 32);
+        let y = ctx.tm.sym("r1", 32);
+        let entry = HashSet::from([x, y]);
+        // Both operands use the previous value at every level. Following
+        // every path to the input would take over 2^48 visits.
+        let mut value = x;
+        for _ in 0..48 {
+            let left = ctx.tm.add(value, y);
+            let right = ctx.tm.xor(value, y);
+            value = ctx.tm.mul(left, right);
+        }
+        let plain = ctx.tm.ult(value, x);
+        assert_eq!(input_fact_returns(&ctx, &entry, plain), Some(false));
+        let ret = ctx.tm.sym("ret0:f", 32);
+        let returned = ctx.tm.ult(value, ret);
+        assert_eq!(input_fact_returns(&ctx, &entry, returned), Some(true));
+        // Even after finding a return value, all other leaves must qualify.
+        let local = ctx.tm.sym("local", 32);
+        for bad in [ctx.tm.ult(local, ret), ctx.tm.ult(ret, local)] {
+            assert_eq!(input_fact_returns(&ctx, &entry, bad), None);
+        }
+    }
 
     #[test]
     fn each_cut_point_by_value_has_its_own_key() {
