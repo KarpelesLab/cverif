@@ -314,6 +314,65 @@ fn countdown_with_addresses_preserves_all_written_registers() {
     assert!(matches!(check(&expected, &code), Status::Mismatch(_)));
 }
 
+const HEADROOM_SOURCE: &str = include_str!("corpus/headroom.c");
+
+// arm-none-eabi-gcc 16.2.1 emits the same 54 bytes for both local types.
+// Keep that exact loop even where the cross compiler is unavailable.
+const HEADROOM_FLAGS: &str = "-mcpu=cortex-m3 -mthumb -Os -ffreestanding -std=gnu11";
+const HEADROOM_CODE: [u16; 27] = [
+    0x2200, 0x211d, 0x4613, 0xb530, 0xf100, 0x0530, // count = total = 0, level = 29, end = jobs + 4
+    0x6844, 0xb134, 0x8804, 0xb124, // skip if !ready or !units
+    0x3201, 0x1049, 0x4423, 0xb292, 0x8101, // ++count, halve level, add units and store progress
+    0x300c, 0x42a8, 0xd1f3, // next task
+    0xeb03, 0x0341, 0xb29b, 0xf5c3, 0x737a, 0x1c50, 0xfb93, 0xf0f0, 0xbd30,
+];
+
+fn check_headroom(code: &[u16], source: &str) -> cverif::verify::FuncReport {
+    let bytes: Vec<_> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let mut image = Image::from_raw(&bytes, 0x10000, "10000 36 T headroom\n").unwrap();
+    image.profile = cverif::thumb::arch::Profile::from_cpu("cortex-m3").unwrap();
+    image.profile.unaligned = true;
+    let mut c = cverif::c::Options::for_image(&image);
+    c.compiler = Some(cverif::c::target::Compiler::Gcc(16, 2, 1));
+    c.command_line = Some(HEADROOM_FLAGS.split_whitespace().map(String::from).collect());
+    let prog = cverif::c::parse_text("headroom.c", source, &c).unwrap();
+    let mut opts = budgeted(1);
+    opts.aliasing = cverif::c::exec::Aliasing::Standard;
+    opts.limits.strict_stack = true;
+    opts.merge = false;
+    opts.joins = false;
+    // Failed induction used to consume most of its share of the work
+    // limit (#302). Give it room to exceed the regression threshold.
+    opts.work_limit = 30_000;
+    verify(&prog, &image, &opts).funcs.pop().expect("headroom")
+}
+
+#[test]
+fn halving_a_short_or_an_int_explores_all_81_paths() {
+    for ty in ["int", "short"] {
+        let source = HEADROOM_SOURCE.replace("short level", &format!("{ty} level"));
+        let f = check_headroom(&HEADROOM_CODE, &source);
+        assert_eq!(f.status, Status::Proved, "{ty}: {} work, {} paths", f.work, f.paths);
+        // Each task is unready, ready with no units, or processed.
+        assert_eq!(f.paths, 81, "{ty}");
+        assert_eq!(f.undefined_paths, 0, "{ty}");
+        assert!(f.work < 10_000, "{ty}: used {} work", f.work);
+    }
+}
+
+#[test]
+fn a_wrong_progress_store_with_a_halved_short_is_a_mismatch() {
+    let mut code = HEADROOM_CODE;
+    code[14] = 0x8102; // strh r2, [r0, #8] stores the count in place of the level
+    let f = check_headroom(&code, HEADROOM_SOURCE);
+    assert!(
+        matches!(&f.status, Status::Mismatch(s) if s.contains("memory at return")),
+        "{:?}, {} work",
+        f.status,
+        f.work
+    );
+}
+
 // GCC 16.2, Cortex-M3 -O3 -ffreestanding (#206). Each loop uses 64
 // post-incrementing word stores. The two arguments may overlap.
 const TWO_FILLS: &[u16] = &[
