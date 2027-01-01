@@ -393,6 +393,17 @@ fn independent_functions_can_overlap_rounds_without_a_run_deadline() {
         assert_eq!(r.initial, [starts, starts], "-j {jobs}");
         assert_eq!(r.report, plain.report, "-j {jobs}");
     }
+    // Even with 16 requested workers, 15 jobs fill all the slots
+    // available under this limit. The leaf can wait for the rounds.
+    let r = run(
+        &obj,
+        false,
+        16,
+        &["--memory-limit", "2G"],
+        &[("CVERIF_TEST_SPAWN_FAIL", "2")],
+    );
+    assert_eq!(r.initial, [15, 15]);
+    assert_eq!(r.report, plain.report);
 }
 
 /// Every check has its two lines, on the thread that makes it, and every round its line.

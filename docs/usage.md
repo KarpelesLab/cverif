@@ -966,8 +966,10 @@ Without a deadline, the first queue also includes callers, callees,
 functions whose addresses are taken and functions with copies or aliases.
 This gives the callee checks the results they need to explain a mismatch.
 Independent functions can run alongside the checks when callee checking
-is enabled and the first queue can fill the requested pool of two or more
-workers. Otherwise the workers start on all functions together.
+is enabled and the first queue can fill at least two workers and all
+available slots. The number of slots is the smaller of the requested
+worker count and the current memory allowance for concurrent proofs.
+Otherwise the workers start on all functions together.
 
 Once the first queue finishes, workers begin the rounds of checks for
 callees that receive secrets from marked functions.

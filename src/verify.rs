@@ -23426,8 +23426,10 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
                 || linked.contains(&fid)
                 || env.clones.contains_key(&fid)
         });
-        // A short initial queue would leave workers idle.
-        if now.len() >= jobs {
+        // Fill the slots available to the first queue. Workers beyond
+        // the memory budget would wait even with every function queued.
+        let slots = jobs.min(crate::mem::parallel_capacity());
+        if slots > 1 && now.len() >= slots {
             (now, later)
         } else {
             (todo.clone(), Vec::new())
@@ -23673,7 +23675,12 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             // have, they are made again after the other functions if the run has time then,
             // from these results, see `resume` below.  So they are where a marked function
             // was not verified here, and gives its callees nothing yet.)
-            let own = callee_checks.then(|| {
+            // Without a run deadline the rounds never need to resume
+            // after the later queue. Avoid a second copy of every
+            // report and coverage set and a history of every round.
+            let can_resume =
+                callee_checks && (opts.deadline.is_some() || std::env::var_os("CVERIF_CT_CUT_AFTER").is_some());
+            let own = can_resume.then(|| {
                 let own = |k: usize| (fids[k], ats[k], outs[k].copy());
                 (0..outs.len())
                     .filter(|&k| !waiting(&outs[k]))
@@ -23681,7 +23688,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
                     .collect::<Vec<_>>()
             });
             let not_verified = (outs.iter().zip(&fids)).any(|(o, &f)| waiting(o) && marked(f));
-            let checks = Some(&mut made);
+            let checks = can_resume.then_some(&mut made);
             let verified = outs.len();
             let short = callee_checks
                 && ct_hooks::ct_auto(
