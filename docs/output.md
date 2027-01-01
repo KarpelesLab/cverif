@@ -166,7 +166,7 @@ a run. The clock continues across `end` markers.
 For example, these lines show a 35 ms interval between events.
 
 ```jsonl
-{"event":"start","name":"read","address":4096,"elapsed_ms":120,"worker":"cverif-worker-1"}
+{"event":"start","name":"read","address":4096,"memory_slots":7,"elapsed_ms":120,"worker":"cverif-worker-1"}
 {"event":"done","name":"read","address":4096,"status":"proved","detail":"","work":842,"ms":32,"cached":false,"held":0,"elapsed_ms":155,"worker":"cverif-worker-1"}
 ```
 
@@ -248,9 +248,17 @@ said above: a reader that wants the results passes over every line that has a `p
   short of memory or a check of the round needs its place; its `done` line says
   `"status":"dropped"`: it has no result, and nothing of it is in the report.
 
-Two optional fields describe memory usage. They precede `elapsed_ms`, which is
+Three optional fields describe memory usage. They precede `elapsed_ms`, which is
 the last field unless a `worker` follows it.
 
+- `"memory_slots":N` on a worker's `start` line and on `round` lines gives
+  the scheduler's estimate of how many proofs the current memory budget
+  can accommodate at once, including proofs already running. For example,
+  with `-j 64` and `"memory_slots":7`, the pool can admit work up to seven
+  simultaneous proofs. The estimate can fall below the number already
+  running as their allocations grow. The available work and the number
+  of worker threads also limit concurrency. The field is absent when
+  memory scheduling is disabled (`--memory-limit 0`).
 - `"held":N` on the `done` line of a function that a worker verified: the most bytes its
   verification held at once, in every way it was tried (what its thread allocated less
   what it freed since the function started, counted in steps of 256 KiB at the finest,

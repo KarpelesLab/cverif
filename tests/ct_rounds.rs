@@ -187,7 +187,10 @@ fn run(obj: &Path, leaks: bool, jobs: usize, args: &[&str], hooks: &[(&str, &str
     let _ = std::fs::remove_file(&log);
     let mut c = Command::new(env!("CARGO_BIN_EXE_cverif"));
     c.arg(obj).arg(source()).arg("-I").arg(root().join("include"));
-    c.args(["--cpu", "cortex-m3", "--memory-limit", "0", "-j", &jobs.to_string()]);
+    c.args(["--cpu", "cortex-m3", "-j", &jobs.to_string()]);
+    if !args.contains(&"--memory-limit") {
+        c.args(["--memory-limit", "0"]);
+    }
     c.arg("--progress").arg(&log).args(args);
     if leaks {
         c.args(["-D", "JOIN_LEAKS"]);
@@ -332,6 +335,25 @@ fn well_formed(lines: &[Line], jobs: usize) -> BTreeMap<(String, bool), usize> {
     }
     assert!(at.is_empty(), "checks that do not end: {at:?}");
     made
+}
+
+#[test]
+fn rounds_and_workers_sample_the_memory_budget() {
+    let dir = dir("memory-slots");
+    let Some(obj) = build(&dir, false) else { return };
+    let r = run(&obj, false, 12, &["--memory-limit", "256M"], &[]);
+    for lines in &r.checks {
+        assert!(lines.iter().any(|line| line.is("event", "round")));
+        assert!(lines.iter().any(|line| line.is("event", "start")));
+        for line in lines {
+            if line.is("event", "done") {
+                assert!(line.get("memory_slots").is_none(), "{}", line.text);
+            } else {
+                let slots: usize = line.get("memory_slots").unwrap().parse().unwrap();
+                assert!((1..=8).contains(&slots), "{}", line.text);
+            }
+        }
+    }
 }
 
 /// Every check has its two lines, on the thread that makes it, and every round its line.

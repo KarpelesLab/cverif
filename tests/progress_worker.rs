@@ -161,6 +161,13 @@ fn workers(round: &[Line], jobs: usize) -> HashMap<(String, String), Option<Stri
         }
         match line.event() {
             "start" => {
+                let own = if line.worker().is_some() {
+                    let slots: usize = line.get("memory_slots").unwrap().parse().unwrap();
+                    assert!(slots > 0, "{}", line.text);
+                    own.strip_suffix(&["memory_slots"]).unwrap()
+                } else {
+                    own
+                };
                 assert_eq!(own, ["event", "name", "address"], "{}", line.text);
                 let worker = line.worker().map(str::to_string);
                 if let Some(w) = &worker {
@@ -263,6 +270,28 @@ fn three_functions(dir: &Path) -> Command {
         .args(["--cpu", "cortex-m3", "--base", "0x10000", "--symbols", "three.nm"])
         .args(["three.bin", "three.c"]);
     c
+}
+
+#[test]
+fn start_shows_the_memory_budget_even_before_a_shortage() {
+    let dir = dir("memory-slots");
+    for limit in ["256M", "0"] {
+        let (_, log) = run(
+            three_functions(&dir).args(["-j", "16", "--memory-limit", limit]),
+            &dir.join(format!("{limit}.log")),
+        );
+        let mut starts = 0;
+        for line in log.iter().flatten() {
+            if line.event() == "start" && limit != "0" {
+                let slots: usize = line.get("memory_slots").unwrap().parse().unwrap();
+                assert!((1..=8).contains(&slots), "{}", line.text);
+                starts += 1;
+            } else {
+                assert!(line.get("memory_slots").is_none(), "{}", line.text);
+            }
+        }
+        assert_eq!(starts, if limit == "0" { 0 } else { 3 });
+    }
 }
 
 /// A pause in one function advances the shared clock even with

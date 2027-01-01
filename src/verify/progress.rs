@@ -144,9 +144,10 @@ impl Progress {
             // (What the `done` line says the function held is of this thread from here.)
             crate::mem::most_from_here();
             let text = format!(
-                "{{\"event\":\"start\",\"name\":{},\"address\":{addr}{}{}",
+                "{{\"event\":\"start\",\"name\":{},\"address\":{addr}{}{}{}",
                 crate::explain::json_str(name),
                 phase(check),
+                worker.map_or_else(String::new, |_| memory_slots()),
                 memory()
             );
             self.event(text, worker, None);
@@ -173,7 +174,8 @@ impl Progress {
         if self.on() {
             let expected_ms = expected_ms();
             let text = format!(
-                "{{\"event\":\"round\",\"phase\":\"ct\",\"round\":{round},\"checks\":{checks},\"expected_ms\":{expected_ms}"
+                "{{\"event\":\"round\",\"phase\":\"ct\",\"round\":{round},\"checks\":{checks},\"expected_ms\":{expected_ms}{}",
+                memory_slots()
             );
             self.event(text, None, None);
         }
@@ -261,6 +263,16 @@ fn phase(check: Option<Check>) -> String {
 /// count its allocations (another allocator than `mem::Reserve`).
 fn held(worker: Option<&str>) -> String {
     worker.map_or_else(String::new, |_| format!(",\"held\":{}", crate::mem::most_held()))
+}
+
+/// Memory can limit concurrency well before the watch marks the run
+/// short of memory. Sample the same estimate used for new work (#267).
+/// This is the total allowed at this point, including active workers.
+fn memory_slots() -> String {
+    match crate::mem::parallel_capacity() {
+        usize::MAX => String::new(),
+        n => format!(",\"memory_slots\":{n}"),
+    }
 }
 
 /// On a line written while the run is short of memory under a limit (the memory in use is

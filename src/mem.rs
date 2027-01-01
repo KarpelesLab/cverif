@@ -1863,7 +1863,8 @@ fn capacity(budget: usize, limit: usize, used: usize) -> usize {
     workers.max(1)
 }
 
-/// Called under the worker pool lock before a job starts its clock.
+/// The worker pool checks this under its lock before starting a job.
+/// Deadline shares and progress events also sample it during a run.
 pub(crate) fn parallel_capacity() -> usize {
     capacity(
         PARALLEL_BUDGET.load(Relaxed),
