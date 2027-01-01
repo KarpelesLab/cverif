@@ -3503,6 +3503,33 @@ fn file_scope_compound_literals() {
     }
 }
 
+/// A load saved from a loop may depend on whether its address pointed
+/// into the loop variable (#307). Passing the saved value after the loop
+/// must leave the slot free for another local. A new entry into the same
+/// block must still expose the local to its callee.
+#[test]
+fn saved_load_after_slot_reuse() {
+    let cc = &GCC_M3;
+    if !have(cc) {
+        return;
+    }
+    let src = corpus("reused_slot.c");
+    let run = |variant: &str| {
+        let flags = ["-O2", "-ffreestanding", variant];
+        check(&build_as(cc, &src, &flags, false), &src)
+    };
+    let r = run("-fstack-reuse=all");
+    for (name, change) in [("reuse", "-DCHANGE_CURRENT"), ("reenter", "-DCHANGE_SECOND")] {
+        assert_eq!(func(&r, name).status, Status::Proved, "{name}\n{}", describe(&r));
+        let bad = run(change);
+        assert!(
+            matches!(func(&bad, name).status, Status::Mismatch(_)),
+            "{change}\n{}",
+            describe(&bad)
+        );
+    }
+}
+
 /// A compound literal in a function lives until its enclosing block ends: after the `if`
 /// whose condition holds it, the binary may free its storage and tail-call, even where the
 /// callee it was passed to may have kept its address; and `memcmp`, which writes no memory,

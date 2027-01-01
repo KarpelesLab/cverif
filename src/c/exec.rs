@@ -6888,6 +6888,10 @@ pub struct CExec<'a> {
     /// path (the latest few, see `retire`): an access through a pointer of unknown target
     /// does not touch one (`whole_object_access`).
     dead_exposed: Vec<crate::sym::Exposed>,
+    /// Block locals between lifetimes. Their bases remain in `objs` for
+    /// the next entry into the block. Saved expressions can mention those
+    /// bases without giving a callee access to the old storage (#307).
+    ended_locals: HashSet<T>,
     /// Global variables accessed by name on this path.
     touched: Vec<u32>,
     /// Objects accessed by name on this path: (address, size, sealed: see `CEnv::sealed`,
@@ -7776,6 +7780,7 @@ impl<'a> CExec<'a> {
             claims: Vec::new(),
             read_structs: Vec::new(),
             dead_exposed: Vec::new(),
+            ended_locals: HashSet::new(),
             claims_outside_gcc: false,
             claims_typeless: false,
             untyped_ran: false,
@@ -11223,6 +11228,14 @@ impl<'a> CExec<'a> {
         self.place_address(ctx, lv, usage)
     }
 
+    /// A reference by name or an initializer is in the local's block.
+    /// This can be a new lifetime using the same symbolic base.
+    fn local_base(&mut self, var: u32) -> T {
+        let base = self.frames.last().unwrap().locals[var as usize];
+        self.ended_locals.remove(&base);
+        base
+    }
+
     fn place_address(&mut self, ctx: &mut Ctx, e: &Expr, usage: PlaceUse) -> R<(T, Bounds)> {
         let p = self.prog();
         // Also catches projections through temporary references, e.g. get().field.
@@ -11231,7 +11244,7 @@ impl<'a> CExec<'a> {
         }
         match &e.kind {
             EK::Local(i) => {
-                let base = self.frames.last().unwrap().locals[*i as usize];
+                let base = self.local_base(*i);
                 Ok((base, p.size_of(e.ty).map(|s| (base, s))))
             }
             EK::Global(g) => {
@@ -11543,7 +11556,7 @@ impl<'a> CExec<'a> {
                 Ok((m, bounds))
             }
             EK::Compound { var, zero, items } => {
-                let base = self.frames.last().unwrap().locals[*var as usize];
+                let base = self.local_base(*var);
                 self.init_object(ctx, base, e.ty, *zero, items)?;
                 Ok((base, p.size_of(e.ty).map(|s| (base, s))))
             }
@@ -12993,6 +13006,7 @@ impl<'a> CExec<'a> {
                     .filter_map(|&l| frame.locals.get(l as usize).copied())
                     .collect();
                 self.escaped.retain(|e| !gone.contains(e));
+                self.ended_locals.extend(gone.iter().copied());
                 self.retire(&gone);
                 self.mem.exposed.retain(|e| !gone.contains(&e.base));
                 for b in &gone {
@@ -17099,7 +17113,9 @@ impl<'a> CExec<'a> {
     /// binary must keep them in memory, where the callee can, and read them back after the call.
     fn note_escape(&mut self, ctx: &mut Ctx, v: T) {
         for base in ctx.address_bases(v) {
-            if !self.objs.contains_key(&base) {
+            // For example, a value saved from a load in an earlier block
+            // can still contain a test for aliasing a local of that block.
+            if !self.objs.contains_key(&base) || self.ended_locals.contains(&base) {
                 continue;
             }
             if let Some(i) = self.borrowing.iter().position(|&b| b == base) {
@@ -17126,6 +17142,7 @@ impl<'a> CExec<'a> {
                 && ctx.tm.width(v) == 32
                 && let Some((base, _)) = ctx.private_split(v)
                 && self.objs.contains_key(&base)
+                && !self.ended_locals.contains(&base)
                 && !self.dyn_objs.contains_key(&base)
                 && !self.escaped.contains(&base)
             {
@@ -18693,6 +18710,7 @@ impl<'a> CExec<'a> {
         // Locals die with the activation.
         self.retire(&frame.locals);
         for l in frame.locals.into_iter().chain(frame.allocas) {
+            self.ended_locals.remove(&l);
             self.dyn_objs.remove(&l);
             self.mem.private.remove(&l);
             self.objs.remove(&l);
@@ -18961,6 +18979,7 @@ impl<'a> CExec<'a> {
         self.read_structs.retain(|c| a.read_structs.contains(c));
         self.dead_exposed
             .retain(|d| a.dead_exposed.iter().any(|x| x.base == d.base));
+        self.ended_locals.retain(|b| a.ended_locals.contains(b));
         self.claims_outside_gcc |= a.claims_outside_gcc;
         self.claims_typeless |= a.claims_typeless;
         self.untyped_ran |= a.untyped_ran;
@@ -19282,7 +19301,7 @@ impl<'a> CExec<'a> {
                         self.eval(ctx, e)?;
                     }
                     OpKind::Init { var, zero, items } => {
-                        let base = self.frames.last().unwrap().locals[*var as usize];
+                        let base = self.local_base(*var);
                         let lty = p.funcs[self.frames.last().unwrap().func as usize].locals[*var as usize].ty;
                         self.init_object(ctx, base, lty, *zero, items)?;
                     }
