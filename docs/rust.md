@@ -1080,8 +1080,11 @@ A `path` begins with a name or `::`, never with the `<` of a qualified
 path. If several arms could match, cverif refuses types beginning with
 edition-dependent names such as `async`, `await`, `try` or `gen`.
 
-A forwarded type stays whole. A forwarded path matches `path` and
-`ty`, and can start a list of bounds in a `ty` capture. An expression,
+A forwarded type stays whole. In `choose!(x $t)` with `$t:ty` bound to
+`&u32`, the expression `x` ends before the type. Writing `choose!(x &u32)`
+directly gives a single expression. The same rule keeps the leading
+`::` of a forwarded path inside the path. A forwarded path matches
+`path` and `ty`, and can start a list of bounds in a `ty` capture. An expression,
 a literal or a block begins no type. With competing arms, an `expr`
 capture can take a literal, a name whose meaning is independent of
 the edition, or a forwarded expression, literal or block. A path of such

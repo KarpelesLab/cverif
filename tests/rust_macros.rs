@@ -186,6 +186,40 @@ fn forwarded_literal_arms_follow_rustc() {
 }
 
 #[test]
+fn forwarded_type_or_path_cannot_supply_an_expression_operator() {
+    let src = r#"
+        macro_rules! choose { ($x:expr) => { 1 }; ($x:ident $t:ty) => { 2 }; }
+        macro_rules! forward { ($t:ty) => { choose!(x $t) } }
+        #[no_mangle] pub fn f() -> u32 { forward!(TYPE) }
+    "#;
+    let one = &[1, 0x20, 0x70, 0x47];
+    let two = &[2, 0x20, 0x70, 0x47];
+    for ty in [
+        "&u32",
+        "&&u32",
+        "*mut u32",
+        "(u8, u8)",
+        "[u8]",
+        "::core::num::NonZeroU8",
+        "<T as A<B,C>>::Item",
+    ] {
+        let text = src.replace("TYPE", ty);
+        assert_eq!(status(&text, two), Status::Proved, "{ty}");
+        assert!(matches!(status(&text, one), Status::Mismatch(_)), "{ty}");
+        // The type of a cast is part of the expression.
+        let cast = text.replace("choose!(x $t)", "choose!(x as $t)");
+        assert_eq!(status(&cast, one), Status::Proved, "{ty}");
+    }
+    let path = src.replace(":ty", ":path").replace("TYPE", "::core::num::NonZeroU8");
+    assert_eq!(status(&path, two), Status::Proved);
+    assert!(matches!(status(&path, one), Status::Mismatch(_)));
+    // The same tokens written directly can be part of the expression.
+    let plain = src.replace("forward!(TYPE)", "choose!(x & u32)");
+    assert_eq!(status(&plain, one), Status::Proved);
+    assert!(matches!(status(&plain, two), Status::Mismatch(_)));
+}
+
+#[test]
 fn fragment_forwarding_and_rule_order() {
     let src = r#"
         macro_rules! inner { (1) => { 12 }; ($x:expr) => { 4 }; }

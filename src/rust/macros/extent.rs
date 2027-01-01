@@ -397,14 +397,29 @@ fn simple_cast(input: &mut Tokens<'_, '_>) -> bool {
         })
 }
 
+/// The punctuation at the start of an opaque fragment cannot supply
+/// a prefix, postfix or infix operator in the enclosing expression.
+fn plain(input: &Tokens<'_, '_>) -> bool {
+    input.t.first().is_some_and(|t| t.fragment.is_none())
+}
+
+/// A forwarded type or path after a complete operand starts another
+/// fragment, even when its spelling begins with `&`, `::`, `[` or `(`.
+/// A cast takes its type separately while reading `as`.
+fn forwarded_type_or_path(input: &Tokens<'_, '_>) -> bool {
+    input
+        .t
+        .first()
+        .and_then(|t| t.fragment)
+        .is_some_and(|f| matches!(f.kind, FragmentKind::Type | FragmentKind::Path))
+}
+
 /// One operand of a known extent, possibly followed by fields, calls
 /// and indexing. The commas inside a group belong to this operand.
 fn simple_operand(input: &mut Tokens<'_, '_>) -> bool {
     // At the start of an operand, `!` negates the operand that follows.
     // After a path it could introduce a macro, which this scan leaves out.
-    while input.t.first().is_some_and(|t| t.fragment.is_none() && t.text == "!") {
-        input.t = &input.t[1..];
-    }
+    while plain(input) && input.eat("!") {}
     let name = |s: &str| segment(s) && !BY_EDITION.contains(&s) && !matches!(s, "crate" | "super");
     let Some(first) = input.t.first() else { return false };
     if let Some(fragment) = first.fragment {
@@ -419,7 +434,7 @@ fn simple_operand(input: &mut Tokens<'_, '_>) -> bool {
         } else {
             input.t = &input.t[1..];
         }
-        while input.eat("::") {
+        while plain(input) && input.eat("::") {
             if matches!(input.peek(), "<" | "<<") {
                 if !simple_angles(input) || input.peek() != "(" {
                     return false;
@@ -438,12 +453,12 @@ fn simple_operand(input: &mut Tokens<'_, '_>) -> bool {
         return false;
     }
     loop {
-        while matches!(input.peek(), "(" | "[") {
-            if input.t[0].fragment.is_some() || tree(input).is_err() {
+        while plain(input) && matches!(input.peek(), "(" | "[") {
+            if tree(input).is_err() {
                 return false;
             }
         }
-        if !input.eat(".") {
+        if !plain(input) || !input.eat(".") {
             return true;
         }
         let Some(field) = input.t.first() else { return false };
@@ -451,7 +466,7 @@ fn simple_operand(input: &mut Tokens<'_, '_>) -> bool {
             return false;
         }
         input.t = &input.t[1..];
-        if input.eat("::") && (!name(field.text) || !simple_angles(input) || input.peek() != "(") {
+        if plain(input) && input.eat("::") && (!name(field.text) || !simple_angles(input) || input.peek() != "(") {
             return false;
         }
     }
@@ -462,7 +477,7 @@ fn simple_operand(input: &mut Tokens<'_, '_>) -> bool {
 /// of known operands and operators, also for a closure's expression body.
 pub(super) fn simple_expression(mut input: Tokens<'_, '_>) -> bool {
     // The matcher already checked the edition of the fragment.
-    if input.t.first().is_some_and(|t| t.fragment.is_none()) {
+    if plain(&input) {
         if input.eat("_") {
             return matches!(input.peek(), "" | "," | ";" | "=>");
         }
@@ -470,9 +485,9 @@ pub(super) fn simple_expression(mut input: Tokens<'_, '_>) -> bool {
             return input.peek() == "{" && tree(&mut input).is_ok() && matches!(input.peek(), "" | "," | ";" | "=>");
         }
     }
-    if input.t.first().is_some_and(|t| t.fragment.is_none()) && matches!(input.peek(), "move" | "|" | "||") {
+    if plain(&input) && matches!(input.peek(), "move" | "|" | "||") {
         input.eat("move");
-        if input.t.first().is_none_or(|t| t.fragment.is_some()) || closure_head(&mut input).is_err() {
+        if !plain(&input) || closure_head(&mut input).is_err() {
             return false;
         }
         if input.peek() == "{" {
@@ -481,18 +496,16 @@ pub(super) fn simple_expression(mut input: Tokens<'_, '_>) -> bool {
     }
     let mut compared = false;
     while simple_operand(&mut input) {
-        while input.t.first().is_some_and(|t| t.fragment.is_none()) && input.eat("as") {
+        while plain(&input) && input.eat("as") {
             if !simple_cast(&mut input) {
                 return false;
             }
         }
-        // A forwarded fragment (such as a type starting with `<`) is
-        // opaque. Its first token cannot supply an infix operator.
-        if input.t.first().is_some_and(|t| t.fragment.is_some()) {
-            return false;
+        if !plain(&input) {
+            return input.t.is_empty() || forwarded_type_or_path(&input);
         }
         match input.peek() {
-            "" | "," | ";" | "=>" => return true,
+            "," | ";" | "=>" => return true,
             "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>" => {}
             // After an operand these are infix operators. Only `&&` and
             // `||` bind more loosely than a comparison, so they can start
@@ -556,6 +569,9 @@ pub(super) fn expression(input: &mut Tokens<'_, '_>) -> Result<bool> {
     loop {
         let text = input.peek();
         if matches!(text, "," | ";" | "=>" | "") {
+            break;
+        }
+        if sure && !operand && forwarded_type_or_path(input) {
             break;
         }
         if input.t[0].fragment.is_some() || opening(text) {
