@@ -147,19 +147,30 @@ impl Names {
     }
 
     /// Textual definitions have already expanded. Resolve a named
-    /// import all the way to alloc::vec, stopping at a macro binding or
-    /// a grouped self import (which brings only the module).
-    pub(in crate::rust) fn literal_vec_macro(&self, module: &str, spelling: &str, rooted: bool) -> Result<bool> {
+    /// import all the way to alloc::vec or alloc::format, stopping at a
+    /// macro binding or a grouped self import (only the module).
+    pub(in crate::rust) fn alloc_macro(
+        &self,
+        module: &str,
+        spelling: &str,
+        rooted: bool,
+    ) -> Result<Option<AllocMacro>> {
         if rooted {
-            return Ok(spelling == "alloc::vec" && !self.alloc_shadowed);
+            return Ok(if self.alloc_shadowed {
+                None
+            } else {
+                spelling.strip_prefix("alloc::").and_then(AllocMacro::named)
+            });
         }
-        if spelling == "vec" && !self.is_imported(&join(module, spelling)) {
-            return Ok(!self.imported_macro(module, spelling)?);
+        if let Some(kind) = AllocMacro::named(spelling)
+            && !self.is_imported(&join(module, spelling))
+        {
+            return Ok((!self.imported_macro(module, spelling)?).then_some(kind));
         }
         let path = self.resolve_until(module, spelling, &|key| {
             self.macro_binding(key).is_some() || self.aliases.get(key).is_some_and(|alias| alias.type_only)
         })?;
-        Ok(self.alloc_path(&path) == Some("vec"))
+        Ok(self.alloc_path(&path).and_then(AllocMacro::named))
     }
 
     fn external_macro(&self, path: &str) -> Option<MacroBinding> {

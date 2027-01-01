@@ -8,6 +8,22 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AllocMacro {
+    Vec,
+    Format,
+}
+
+impl AllocMacro {
+    fn named(name: &str) -> Option<Self> {
+        match name {
+            "vec" => Some(Self::Vec),
+            "format" => Some(Self::Format),
+            _ => None,
+        }
+    }
+}
+
 type Function = (u32, Arc<super::FuncType>);
 pub(crate) type Libraries = HashMap<PathBuf, Arc<Library>>;
 
@@ -279,11 +295,11 @@ impl super::Parser<'_, '_> {
         for (key, alias) in Arc::unwrap_or_clone(items.aliases) {
             let name = key.rsplit("::").next().unwrap();
             let root = alias.path.split("::").next().unwrap();
-            // A block may import the standard vec! macro under another name.
-            let vec_macro = !alias.type_only
-                && alias.path == "alloc::vec"
-                && self.names.literal_vec_macro(self.module, &alias.path, false)?;
-            if !vec_macro && !matches!(root, "core" | "std" | "crate" | "self" | "super")
+            // A block may import a standard alloc macro under another name.
+            let alloc_macro = !alias.type_only
+                && matches!(alias.path.as_str(), "alloc::vec" | "alloc::format")
+                && self.names.alloc_macro(self.module, &alias.path, false)?.is_some();
+            if !alloc_macro && !matches!(root, "core" | "std" | "crate" | "self" | "super")
                 || matches!(name, "core" | "std" | "Self" | "self" | "super" | "crate")
                 || self.names.block.constants.contains_key(name)
                 || self.names.primitive_params.contains(name)
@@ -301,7 +317,7 @@ impl super::Parser<'_, '_> {
                 self.names.resolve(self.module, &alias.path)?
             };
             self.names.check_primitive_import(name, &path)?;
-            if !vec_macro
+            if !alloc_macro
                 && !self.names.known_import(&path)
                 && !(self.names.modules.contains(&path) && leading.get(name) == Some(&alias.path))
                 && !self.functions.contains_key(&path)

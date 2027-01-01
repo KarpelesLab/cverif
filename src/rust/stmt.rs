@@ -539,7 +539,7 @@ impl<'a> Parser<'_, 'a> {
             }
             let mutable = c.eat("mut");
             let name = c.binding_name()?;
-            if !mutable && let Some(init) = self.bind_literal_vec(name, c)? {
+            if !mutable && let Some(init) = self.bind_owned_length(name, c)? {
                 return Ok(init);
             }
             let (ty, joint, spelling) = if c.eat(":") {

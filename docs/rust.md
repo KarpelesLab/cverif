@@ -997,14 +997,22 @@ A list of unsuffixed literals defaults to `i32`. An empty list or a
 list with locals whose type is still unknown needs an annotation.
 Repeats such as `vec![x; 8]` and `vec![x; Packet::WIDTH]` accept an
 integer literal or a named `usize` constant as the count. Even a
-zero count evaluates the element once and constrains its type. The proof
-records the assumption that Rust may elide the allocation and
-deallocation. When rustc keeps a call to
-`__rust_no_alloc_shim_is_unstable_v2`, the verifier executes the
+zero count evaluates the element once and constrains its type.
+
+An immutable local such as `let s = format!("{{{}}}", "é");` also
+supports `s.len()` and `s.is_empty()`. Length counts UTF-8 bytes,
+four in this example. The template must be a string literal with
+only ordinary text, escaped braces and plain `{}` fields. Each field
+takes a string literal. Captures, format specifiers and other arguments
+leave the function `UNSUPPORTED`.
+
+For both `Vec` and `String`, the proof records the assumption that
+Rust may elide allocation and deallocation. When rustc keeps a call
+to `__rust_no_alloc_shim_is_unstable_v2`, the verifier executes the
 linked instructions. A missing shim or an unmatched call that may
-construct or drop the vector leaves the function `UNSUPPORTED`.
-Access to the buffer, moves, mutation and `format!` also leave that
-function unsupported. The rest of the crate is still read.
+construct or drop the local leaves the function `UNSUPPORTED`.
+Access to the buffer, moves and mutation also leave that function
+unsupported. The rest of the crate is still read.
 
 `include!("tables.rs");` in item position reads that file as items of the
 module that invokes it. A relative path starts at the directory of the

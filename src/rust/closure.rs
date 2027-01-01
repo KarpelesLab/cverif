@@ -277,7 +277,7 @@ impl<'a> Parser<'_, 'a> {
     pub(super) fn capture(&mut self, closure: &mut Closure<'a>, moved: bool, loc: Loc) -> Result<Vec<Stmt>> {
         let mut captures = vec![];
         closure.moved = moved;
-        if moved || !self.names.destructors.is_empty() || !self.vector_lengths.is_empty() {
+        if moved || !self.names.destructors.is_empty() || !self.owned_lengths.is_empty() {
             // Move closures snapshot captured scalar values at definition,
             // even if a Copy variable is assigned again before the call.
             // A move closure can own a guard even if it is never called.
@@ -302,17 +302,17 @@ impl<'a> Parser<'_, 'a> {
                 let local = self.locals[*slot as usize].clone();
                 let captured = &*local.name;
                 let owner = drops::needs_drop(self.prog, &self.names, local.ty);
-                // A length-only Vec occupies a scope slot with type VOID.
+                // A length-only Vec or String occupies a scope slot with type VOID.
                 // It still transfers ownership when captured by value.
-                let vector = self.vector_lengths.contains_key(slot);
+                let length_only = self.owned_lengths.contains_key(slot);
                 if !seen.insert(local.name.clone())
-                    || !moved && !owner && !vector
-                    || !vector && tagged::unit(self.prog, local.ty)
+                    || !moved && !owner && !length_only
+                    || !length_only && tagged::unit(self.prog, local.ty)
                     || closure.params.iter().any(|p| p.pattern.binds(captured))
                 {
                     continue;
                 }
-                if hidden && (owner || vector) {
+                if hidden && (owner || length_only) {
                     return Err("Rust macro may capture a value with a destructor".into());
                 }
                 let refers = |t: &Token<'_>| {
@@ -328,18 +328,18 @@ impl<'a> Parser<'_, 'a> {
                 if owner {
                     return Err("unsupported Rust guard capture".into());
                 }
-                if vector {
+                if length_only {
                     // An uncalled closure is not otherwise parsed. Only a
                     // direct length query guarantees a shared borrow here.
                     if may_move {
-                        return Err("unsupported Rust Vec move capture".into());
+                        return Err("unsupported Rust Vec or String move capture".into());
                     }
                     let mut body = closure.body;
                     while !body.t.is_empty() {
                         let used = refers(&body.t[0]);
                         body.next()?;
                         if used {
-                            self.literal_vec_method(loc, self.vector_lengths[slot], &mut body)?;
+                            self.owned_length_method(loc, self.owned_lengths[slot], &mut body)?;
                         }
                     }
                     continue;

@@ -1494,8 +1494,8 @@ impl<'a> Parser<'_, 'a> {
                         .rev()
                         .find(|&&i| &*self.locals[i as usize].name == local)
                 {
-                    if let Some(&len) = self.vector_lengths.get(&id) {
-                        return self.literal_vec_method(loc, len, c);
+                    if let Some(&len) = self.owned_lengths.get(&id) {
+                        return self.owned_length_method(loc, len, c);
                     }
                     if self.futures.receivers.contains(&id) {
                         return self.pinned_receiver(loc, id, c);

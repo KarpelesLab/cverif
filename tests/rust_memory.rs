@@ -5403,8 +5403,17 @@ const VEC_LENGTH: &str = r#"
 }
 "#;
 
+const FORMAT_LENGTH: &str = r#"
+#![no_std]
+#[macro_use] extern crate alloc;
+#[no_mangle] pub fn f() -> usize {
+    let x = format!("ab");
+    x.len()
+}
+"#;
+
 #[test]
-fn rust_literal_vec_length_follows_the_linked_shim() {
+fn rust_literal_vec_and_format_length_follow_the_linked_shim() {
     // rustc 1.96 -Copt-level=2, thumbv7em-none-eabi. The shim precedes f.
     let shim = "_RNvCsGIExRX8pES_7___rustc35___rust_no_alloc_shim_is_unstable_v2";
     let code = [
@@ -5418,31 +5427,34 @@ fn rust_literal_vec_length_follows_the_linked_shim() {
         let r = verify(&program, &image, &Options::default());
         r.funcs.into_iter().find(|f| f.name == "f").unwrap()
     };
-    for source in [VEC_LENGTH, &VEC_LENGTH.replace(": alloc::vec::Vec<u8>", "")] {
-        let f = check(source, &code, shim);
-        assert_eq!(f.status, Status::Proved);
-        assert!(f.assumes.iter().any(|s| s.contains("elide allocation")));
-        let wrong = source.replace("1, 2", "1, 2, 3");
-        assert!(matches!(check(&wrong, &code, shim).status, Status::Mismatch(_)));
-    }
-
-    // A different shim body must be executed, even under the same symbol.
     let mut trap = code;
     trap[0] = 0xde00; // udf #0
-    assert_ne!(check(VEC_LENGTH, &trap, shim).status, Status::Proved);
-    // An unresolved shim is no evidence of what it does.
     let import = [0x10, 0xb5, 0x00, 0xf0, 0x01, 0xf8, 0x10, 0xbd];
     let mut missing = Image::from_raw(&import, 0x1000, "00001000 T f\n").unwrap();
     missing.externals.insert(0x1008, shim.into());
-    let r = memory_report(VEC_LENGTH, &missing);
-    assert!(
-        r.funcs
-            .iter()
-            .any(|f| f.name == "f" && matches!(&f.status, Status::Unsupported(why) if why.contains(shim)))
-    );
-
     let alloc = "_RNvCsGIExRX8pES_7___rustc12___rust_alloc";
-    assert!(matches!(check(VEC_LENGTH, &code, alloc).status, Status::Unsupported(_)));
+    for source in [
+        VEC_LENGTH,
+        &VEC_LENGTH.replace(": alloc::vec::Vec<u8>", ""),
+        FORMAT_LENGTH,
+    ] {
+        let f = check(source, &code, shim);
+        assert_eq!(f.status, Status::Proved);
+        assert!(f.assumes.iter().any(|s| s.contains("elide allocation")));
+        let wrong = source.replace("1, 2", "1, 2, 3").replace("ab", "abc");
+        assert!(matches!(check(&wrong, &code, shim).status, Status::Mismatch(_)));
+
+        // A different shim body must be executed, even under the same symbol.
+        assert_ne!(check(source, &trap, shim).status, Status::Proved);
+        // An unresolved shim is no evidence of what it does.
+        let r = memory_report(source, &missing);
+        assert!(
+            r.funcs
+                .iter()
+                .any(|f| f.name == "f" && matches!(&f.status, Status::Unsupported(why) if why.contains(shim)))
+        );
+        assert!(matches!(check(source, &code, alloc).status, Status::Unsupported(_)));
+    }
 }
 
 #[test]
@@ -5610,5 +5622,86 @@ fn rust_literal_vec_macro_follows_named_imports_and_absolute_paths() {
     for src in [alias, source("", "::alloc::vec![1, 2]")] {
         let foreign = src.replace("extern crate alloc;", "extern crate dep as alloc;");
         assert!(cverif::rust::parse_text("foreign.rs", &foreign).is_err(), "{foreign}");
+    }
+}
+
+#[test]
+fn rust_literal_format_counts_utf8_bytes() {
+    for (args, expected) in [
+        (r#""""#, 0),
+        (r#""a{{b}}""#, 4),
+        (r##"r#"{{{}}}"#, "🐈","##, 6),
+        (r#""\u{e9}{}-{}", "{x}", "\n""#, 7),
+        (r#""\x7b\x7d", "{}""#, 2),
+    ] {
+        let src = FORMAT_LENGTH.replace(r#""ab""#, args);
+        assert_eq!(raw(&src, &[expected, 0x20, 0x70, 0x47]), Status::Proved, "{src}");
+        assert!(matches!(
+            raw(&src, &[expected + 1, 0x20, 0x70, 0x47]),
+            Status::Mismatch(_)
+        ));
+    }
+    let empty = FORMAT_LENGTH
+        .replace("ab", "")
+        .replace("x.len()", "x.is_empty() as usize");
+    assert_eq!(raw(&empty, &[1, 0x20, 0x70, 0x47]), Status::Proved);
+}
+
+#[test]
+fn rust_literal_format_follows_imports_and_textual_scope() {
+    let two = &[2, 0x20, 0x70, 0x47];
+    let qualified = FORMAT_LENGTH.replace("#[macro_use] ", "");
+    let alias = qualified
+        .replace("#[no_mangle]", "use alloc::format as make; #[no_mangle]")
+        .replace("format!", "make!");
+    for src in [
+        qualified.replace("format!", "::alloc::format!"),
+        qualified.replace("format!", "alloc::format!"),
+        alias.clone(),
+        alias
+            .replace("use alloc::format as make; ", "")
+            .replace("let x", "use alloc::format as make; let x"),
+        FORMAT_LENGTH.replace("let x", "let x: alloc::string::String"),
+        FORMAT_LENGTH
+            .replace("#[no_mangle]", "use alloc::string::String as Text; #[no_mangle]")
+            .replace("let x", "let x: Text"),
+        FORMAT_LENGTH.replace("x.len()", "let g = || x.len(); g()"),
+    ] {
+        assert_eq!(raw(&src, two), Status::Proved, "{src}");
+    }
+    let shadow = alias.replace(
+        "#[no_mangle]",
+        "macro_rules! make { ($a:expr) => { [1u8, 2, 3] }; } #[no_mangle]",
+    );
+    assert_eq!(raw(&shadow, &[3, 0x20, 0x70, 0x47]), Status::Proved);
+    assert!(matches!(raw(&shadow, two), Status::Mismatch(_)));
+    let other = alias.replace("alloc::format", "core::stringify");
+    assert!(matches!(raw(&other, two), Status::Unsupported(_)));
+    let foreign = alias.replace("extern crate alloc;", "extern crate dep as alloc;");
+    assert!(cverif::rust::parse_text("foreign.rs", &foreign).is_err());
+}
+
+#[test]
+fn rust_literal_format_rejects_effects_captures_and_other_uses() {
+    let tick = FORMAT_LENGTH.replace("#[no_mangle]", "extern \"C\" { fn tick() -> u8; } #[no_mangle]");
+    for src in [
+        tick.replace(r#""ab""#, r#""{}", unsafe { tick() }"#),
+        tick.replace(r#""ab""#, r#""{}", { unsafe { tick() }; "ab" }"#),
+        FORMAT_LENGTH.replace("let x", "let a = 12; let x").replace("ab", "{a}"),
+        FORMAT_LENGTH.replace(r#""ab""#, r#""{:?}", """#),
+        FORMAT_LENGTH.replace("x.len()", "x.capacity()"),
+        FORMAT_LENGTH.replace("x.len()", "x.as_ptr() as usize"),
+        FORMAT_LENGTH.replace("x.len()", "let y = x; y.len()"),
+        FORMAT_LENGTH.replace("x.len()", "let g = move || x.len(); 2"),
+        FORMAT_LENGTH.replace("x.len()", "let g = || move || r#x.len(); 2"),
+        FORMAT_LENGTH.replace("x.len()", r#"let g = move || format!("{x}"); 2"#),
+        FORMAT_LENGTH.replace("let x", "let mut x").replace("x.len()", "x.clear(); x.len()"),
+        FORMAT_LENGTH.replace(
+            "#[no_mangle]",
+            "trait L {fn len(self) -> usize;} impl L for alloc::string::String {fn len(self) -> usize {7}} #[no_mangle]",
+        ),
+    ] {
+        let result = raw(&src, &[2, 0x20, 0x70, 0x47]);
+        assert!(matches!(result, Status::Unsupported(_)), "{src}: {result:?}");
     }
 }
