@@ -2,8 +2,8 @@
 //!
 //! Cheap signatures (constants, strings, addresses of objects, calls to known helpers) only
 //! *rank* the candidates for a source function.  A name is assigned when the equivalence proof
-//! of the source function against the candidate succeeds: PROVED, or BOUNDED with at least one
-//! path and no mismatch ("bounded match").  Objects without a symbol are located the same way:
+//! of the source function against the candidate succeeds: PROVED or BOUNDED, in either case
+//! with at least one path verified. Objects without a symbol are located the same way:
 //! an address the candidate uses is tried for each object the source function uses, and kept
 //! if the proof goes through.
 //!
@@ -595,9 +595,12 @@ fn callable_of(prog: &Program, env: &CEnv, unplaced: bool) -> Vec<bool> {
         .collect()
 }
 
+/// A trial can exclude every source path as undefined, for instance
+/// when a proposed placement of a pointer makes it null. Any code
+/// satisfies that proof, so it cannot identify a function or an object.
 fn is_good(status: &Status, paths: usize) -> Option<bool> {
     match status {
-        Status::Proved => Some(true),
+        Status::Proved if paths > 0 => Some(true),
         Status::Bounded(_) if paths > 0 => Some(false),
         _ => None,
     }
@@ -1198,6 +1201,7 @@ pub(crate) fn run_with(
         e.callable = callable_of(prog, &e, false);
         let result = crate::verify::caught(|| trial(prog, &image, &e, g, &trial_opts));
         if let Ok((Status::Proved, paths, calls, _)) = result
+            && paths > 0
             && calls.is_empty()
         {
             let hit = done.entry(g).or_insert_with(|| Try {
@@ -1996,7 +2000,10 @@ fn try_function(
                     }
                     None => {
                         if given == Some(addr) || t.last.is_empty() {
-                            t.last = format!("{}: {}", status.label(), status.detail());
+                            t.last = match status {
+                                Status::Proved => "no defined path verified at this placement".into(),
+                                _ => format!("{}: {}", status.label(), status.detail()),
+                            };
                         }
                     }
                 }
@@ -2206,6 +2213,45 @@ fn by_data(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Taking the literal for the address of p makes p null. A source
+    /// dereference then excludes every path. Taking its address still
+    /// has a defined result, which the instructions here return.
+    #[test]
+    fn a_vacuous_proof_places_neither_function_nor_object() {
+        let mut opts = crate::discover::Options::default();
+        let image = crate::discover::open(
+            // ldr r0, [pc, #0]; bx lr; .word 0x08000008; .word 0
+            &[0, 0x48, 0x70, 0x47, 8, 0, 0, 8, 0, 0, 0, 0],
+            0x0800_0000,
+            &[],
+            &["08000000 00000008 T fn_08000000".into()],
+            &mut opts,
+        )
+        .unwrap();
+        let discover = |text| {
+            let prog = crate::c::parse_text("null.c", text, &crate::c::Options::for_image(&image)).unwrap();
+            crate::discover::discover_with_source(&image, &prog, &opts, &VerifyOptions::default())
+        };
+        let (a, preset) = discover("extern int *p; int read_value(void) { return *p; }");
+        assert!(a.discovery.matches.is_empty(), "{:?}", a.discovery.matches);
+        assert!(a.discovery.inferred.is_empty());
+        assert!(preset.funcs.is_empty() && preset.globals.is_empty());
+
+        let (a, _) = discover("extern int *p; int **address(void) { return &p; }");
+        assert!(
+            a.discovery
+                .matches
+                .iter()
+                .any(|m| m.source == "address" && m.how == "proved")
+        );
+        assert!(
+            a.discovery
+                .inferred
+                .iter()
+                .any(|(name, at, _)| name == "p" && *at == 0x0800_0008)
+        );
+    }
 
     /// The search for the target stopped earlier, leaving only the
     /// wrapper matched. A call with a changed result is not forwarding.

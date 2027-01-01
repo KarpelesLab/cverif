@@ -51,8 +51,11 @@ is merely consistent is never trusted for more than its entry points.
 Matching to source is by cheap signatures first (constants, calls, peripheral
 addresses, size) and by proof always: a function gets a source name only when
 the equivalence proof succeeds. Objects are located the same way, as the
-addresses under which the proofs of the functions using them succeed. The
-report lists source functions that were matched, those not found (`-v`: with
+addresses under which the proofs of the functions using them succeed.
+A match needs at least one verified path with defined behavior. For example,
+if a proposed address makes a pointer null and the source always dereferences
+it, that trial identifies neither the function nor the pointer.
+The report lists source functions that were matched, those not found (`-v`: with
 the result of the best attempt) and functions of the binary without source.
 
 A raw image records no core: name it with `--cpu` (see [The core](usage.md#the-core))
