@@ -1,7 +1,7 @@
 //! The preprocessor's feature queries (`__has_builtin(x)`, `__has_attribute(x)`,
 //! `__has_feature(x)`, `__has_include(<x.h>)` of a header not found, `defined(__has_builtin)`
-//! ...) are not_sure: what the compiler answers is not something the image shows, so cverif
-//! answers none of them from a table.  The source is read under each answer an `#if` depends
+//! ...) are not_sure unless the compiler, language or build records settle them.
+//! The source is read under each answer an `#if` depends
 //! on, and a function is proved only if it is proved under every reading of its source.
 //!
 //! Needs `arm-none-eabi-gcc` and clang for the builds; skipped without.
@@ -342,16 +342,16 @@ int known(void) { return 3; }
         }
         for (binary, what) in [(&src, "built-in"), (&fallback, "fallback")] {
             let image = build(cc, flags, binary);
-            let pre14 = matches!(
-                cverif::c::Options::for_image(&image).target.compiler,
-                Compiler::Gcc(..=13, ..)
-            );
+            let compiler = cverif::c::Options::for_image(&image).target.compiler;
             let r = check(&image, &src);
             assert_eq!(r.funcs.len(), 4, "{cc} {flags:?}\n{}", describe(&r));
             let mut proved = 0;
             for f in &r.funcs {
-                if pre14 && f.name == "clamp" {
-                    // GCC before 14 takes the header's zero fallback for __has_extension.
+                // The header's zero fallback decides __has_extension before
+                // GCC 14 and __has_builtin before GCC 10.
+                if matches!(compiler, Compiler::Gcc(..=9, ..))
+                    || (matches!(compiler, Compiler::Gcc(..=13, ..)) && f.name == "clamp")
+                {
                     assert_eq!(f.status, Status::Proved, "{}", describe(&r));
                     proved += f.size as usize;
                     continue;
@@ -493,10 +493,117 @@ fn library_headers_are_read() {
     let _ = std::fs::remove_file(&src);
 }
 
+/// The operator and the generic overflow built-ins arrived in different
+/// releases. Distinguish the header fallback, a native zero and a native one (#298).
+#[test]
+fn generic_overflow_queries_follow_the_unit_compiler() {
+    let src = unique("c");
+    let srcs = std::slice::from_ref(&src);
+    std::fs::write(
+        &src,
+        r#"#ifndef __has_builtin
+#define __has_builtin(x) 2
+#endif
+#define SUB __has_builtin(__builtin_sub_overflow)
+#define HAS(x) __has_builtin(x)
+int f(void) {
+#if __has_builtin(__builtin_add_overflow) == 1 && SUB == 1 && HAS(__builtin_mul_overflow) == 1
+    return 7;
+#elif __has_builtin(__builtin_add_overflow) == 0 && SUB == 0 && HAS(__builtin_mul_overflow) == 0
+    return 8;
+#else
+    return 9;
+#endif
+}
+"#,
+    )
+    .unwrap();
+    let old = Compiler::Gcc(9, 5, 0);
+    for (compiler, value) in [
+        (old, 9),
+        (Compiler::Gcc(10, 1, 0), 7),
+        (Compiler::Gcc(10, 2, 1), 7),
+        (Compiler::Clang(3, 7, 1), 8),
+        (Compiler::Clang(3, 8, 0), 7),
+        (Compiler::Clang(18, 1, 8), 7),
+    ] {
+        let good = check_told(&constant(value), srcs, Some(compiler));
+        assert_eq!(good.funcs[0].status, Status::Proved, "{compiler:?} {}", describe(&good));
+        let wrong = check_told(&constant(if value == 7 { 8 } else { 7 }), srcs, Some(compiler));
+        assert!(
+            matches!(wrong.funcs[0].status, Status::Mismatch(_)),
+            "{compiler:?} {}",
+            describe(&wrong)
+        );
+    }
+
+    // A unit's own DW_AT_producer wins over --compiler. The compiler
+    // named elsewhere in an image is only an assumption.
+    let mut image = constant(7);
+    image.comment = Some("GCC: (GNU) 10.2.1".into());
+    let assumed = |r: &Report| {
+        r.funcs[0]
+            .assumes
+            .iter()
+            .any(|a| a.ends_with(cverif::verify::ASSUMED_COMPILER))
+    };
+    let inferred = check_told(&image, srcs, None);
+    assert_eq!(inferred.funcs[0].status, Status::Proved, "{}", describe(&inferred));
+    assert!(assumed(&inferred));
+    let mut unit = cverif::lines::CompUnit::default();
+    unit.name = src.to_string_lossy().into_owned();
+    unit.producer = "GNU C11 10.2.1 -Os".into();
+    image.units.push(unit);
+    let recorded = check_told(&image, srcs, Some(old));
+    assert_eq!(recorded.funcs[0].status, Status::Proved, "{}", describe(&recorded));
+    assert!(!assumed(&recorded));
+    let _ = std::fs::remove_file(src);
+}
+
+#[test]
+fn generic_overflow_queries_respect_macros_and_unknowns() {
+    let src = unique("c");
+    let run = |compiler, pre: &str, query: &str| {
+        let text = format!("{pre}\nint f(void) {{\n#if {query}\nreturn 7;\n#else\nreturn 8;\n#endif\n}}\n");
+        std::fs::write(&src, text).unwrap();
+        check_told(&constant(7), std::slice::from_ref(&src), compiler)
+            .funcs
+            .remove(0)
+            .status
+    };
+    let gcc = Some(Compiler::Gcc(10, 2, 1));
+    let add = "__has_builtin(__builtin_add_overflow)";
+    for (compiler, pre, query) in [
+        (None, "", add),
+        (Some(Compiler::Gcc(9, 5, 0)), "", add),
+        (gcc, "", "__has_builtin(__builtin_add_overflow_p)"),
+        (gcc, "", "__has_builtin(__builtin_uadd_overflow)"),
+        (gcc, "#define __builtin_add_overflow unrelated", add),
+        (
+            gcc,
+            "#if __has_attribute(x)\n#define __builtin_add_overflow unrelated\n#endif",
+            add,
+        ),
+        (
+            Some(Compiler::Clang(18, 1, 8)),
+            "#define OTHER __builtin_add_overflow\n#define TEST __has_builtin(OTHER)",
+            "TEST",
+        ),
+    ] {
+        let status = run(compiler, pre, query);
+        assert!(
+            matches!(status, Status::Inconclusive(_)),
+            "{compiler:?} {pre} {query} {status:?}"
+        );
+    }
+    let fallback = "#undef __has_builtin\n#ifndef __has_builtin\n#define __has_builtin(x) 0\n#endif";
+    assert!(matches!(run(gcc, fallback, add), Status::Mismatch(_)));
+    let _ = std::fs::remove_file(src);
+}
+
 /// Issue #106: `__has_builtin(__builtin_add_overflow)` asks of a built-in that cverif models
-/// with a macro of its own.  The answer is not_sure: the unit is read with the built-in and
-/// with the hand-written check of the other branch, which mean the same, so its binary is
-/// proved under both readings, and a binary that computes something else is not.
+/// with a macro of its own.  The built-in and the hand-written fallback mean
+/// the same, so either reading proves the binary and rejects the mutant.
 #[test]
 fn a_built_in_cverif_models_with_a_macro_is_answered() {
     let src = corpus("overflow.c");

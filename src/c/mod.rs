@@ -742,6 +742,7 @@ fn compiler_names(facts: &GccFacts, assumed: &target::Target, unknown: &target::
     let mut names: Vec<String> = (lex::COMPILER_MACROS.iter().copied())
         .chain([
             "__FILE_NAME__",
+            "__has_builtin",
             "__has_feature",
             "__has_extension",
             "__has_include",

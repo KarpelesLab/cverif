@@ -13,7 +13,9 @@
 //! the presence of an operator, `Target::has_defined` says so.  This says nothing about
 //! individual headers.  The unit is read under each answer an `#if` depends on, and
 //! a function is proved only if it is proved under every reading of its source (see
-//! `c::readings`).  A C unit's `__has_extension(cxx_static_assert)` is false on GCC
+//! `c::readings`).  `Target::has_builtin` answers the three generic integer overflow
+//! queries where the compiler version settles them.  A C unit's
+//! `__has_extension(cxx_static_assert)` is false on GCC
 //! and clang.  `__has_include` is true for a header found in the
 //! directories cverif was given (or the including file's own): it is there, so the
 //! compiler, which read the unit from them, found it too (1).  One not found is not_sure:
@@ -47,7 +49,7 @@ pub fn table() -> Vec<(&'static str, &'static str)> {
 
 /// The query operators the preprocessor knows of.  (What it knows of them is that they are
 /// operators, which an `#if` must parse as such: clang's own `<stddef.h>` asks
-/// `__building_module(_Builtin_stddef)`.  What they answer stays not_sure.)
+/// `__building_module(_Builtin_stddef)`.  Most answers stay not_sure.)
 pub fn is_query(name: &str) -> bool {
     matches!(
         name,
@@ -70,6 +72,11 @@ impl Target {
     /// answers open.  The source and command line can still define or undefine the name.
     pub fn has_defined(&self, op: &str) -> Option<bool> {
         match op {
+            "__has_builtin" => match self.compiler {
+                Compiler::Gcc(major, ..) => Some(major >= 10),
+                Compiler::Clang(3.., ..) => Some(true),
+                _ => None,
+            },
             "__has_include" if self.stdc_version >= Some(202311) => Some(true),
             "__has_include" | "__has_include_next" => match self.compiler {
                 Compiler::Gcc(5.., ..) | Compiler::Clang(3.., ..) => Some(true),
@@ -84,8 +91,23 @@ impl Target {
         }
     }
 
-    /// What `op(arg)` gives in an `#if`: never known (`Answer::Unknown`), whatever the
-    /// compiler.  The preprocessor reads both answers (see the module's comment).
+    /// GCC has the generic overflow built-ins since 5, but the query
+    /// operator only since 10. Clang added all three in 3.8. These are
+    /// front-end built-ins, independent of the target and library options.
+    /// Without the operator a header may supply a fallback of its own.
+    pub(crate) fn has_builtin(&self, name: &str) -> Option<bool> {
+        if !matches!(
+            name,
+            "__builtin_add_overflow" | "__builtin_sub_overflow" | "__builtin_mul_overflow"
+        ) || self.has_defined("__has_builtin") != Some(true)
+        {
+            return None;
+        }
+        Some(!matches!(self.compiler, Compiler::Clang(3, ..=7, _)))
+    }
+
+    /// The deprecated table interface always returns `Answer::Unknown`.
+    /// The preprocessor decides queries in the context of the unit.
     #[deprecated(
         since = "0.1.11",
         note = "feature queries are not_sure: the preprocessor reads both answers"

@@ -353,6 +353,14 @@ compilation database) to read the sources as built with it.
 not_sure unless the compiler, language or build records settle them. They decide only which
 branch of the source is read, never what a built-in means (a function that uses one cverif
 does not model is `UNSUPPORTED`).
+GCC 10 and later and clang 3 and later define **`__has_builtin`**.
+GCC before 10 leaves it undefined, so a header can supply its own fallback.
+For `__builtin_add_overflow`, `__builtin_sub_overflow` and `__builtin_mul_overflow`,
+the operator returns 1 on GCC 10 and later and clang 3.8 and later.
+Clang 3.0 through 3.7 returns 0. Other built-ins and operands that might expand
+as macros stay not_sure. The unit's own debug record takes precedence over
+`--compiler`. When cverif infers the compiler from the rest of the image,
+the result names that assumption.
 GCC before 14 leaves **`__has_feature`** and **`__has_extension`** undefined.
 Headers such as newlib's `<sys/cdefs.h>` can then supply their own fallback.
 GCC 14 and later and clang 3 and later define both operators. In C they answer
@@ -544,8 +552,8 @@ otherwise.
 ### Not sure: what only the compiler knows
 
 cverif verifies bytes: it does not guess what only the compiler that built the image
-knows. A feature query, `defined(__has_builtin)`, a predefined macro the image does not
-decide (above), or an `#if` comparing the value of a query (`__has_c_attribute(x) >=
+knows. An undecided feature query, operator test such as `defined(__has_builtin)`,
+predefined macro (above), or `#if` comparing the value of a query (`__has_c_attribute(x) >=
 202000L`) is *not_sure*: the unit is read under each value an `#if` depends on (a query is
 0 or some nonzero value; an `#if` that no such value decides is read true and false), and a
 function is `PROVED` only if it is proved under every reading of its source.

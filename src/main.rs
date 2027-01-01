@@ -81,8 +81,9 @@ OPTIONS:
                            leaves what it established, and which functions were running
     --compiler <CC>        The compiler that built the units that have no record of their own
                            (no -g), gcc-X.Y.Z or clang-X.Y.Z (as --version prints it): its
-                           predefined macros (__GNUC__...) are their source's
-                           (__has_builtin() and the like are not_sure whatever the compiler).
+                           version decides predefined macros (__GNUC__...) and some feature
+                           queries, including __has_builtin for the generic add, subtract
+                           and multiply overflow built-ins. Other queries can stay not_sure.
                            A unit built with -g is read by the compiler its own debug record
                            names.  Default for the others: the one compiler the image names
                            (.comment, the other units' records), an assumption the results

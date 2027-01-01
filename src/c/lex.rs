@@ -1754,7 +1754,7 @@ impl Preprocessor {
 
     /// Answer `__has_builtin(x)`, `__has_attribute(x)`, `defined(__has_feature)` and the
     /// like as the compiler of `target` does (see `c::has`); by default as an unidentified
-    /// compiler, which has none of them and whose queries are refused.
+    /// compiler, whose answers are generally read both ways.
     ///
     /// Also take the target's [`undecided`](super::target::Target::undecided) macros, those
     /// whose definition the image does not tell (the build's options not recorded): `target`
@@ -2529,6 +2529,19 @@ impl Preprocessor {
                     )?
                 {
                     continue;
+                }
+                // A macro can introduce __has_builtin(NAME) during an #if.
+                // Clang takes NAME literally, even if expanding it would
+                // spell a known built-in. Keep it for query_opaque just
+                // as eval_if_inner does for a directly written query.
+                if self.opaques.is_some()
+                    && &**name == "__has_builtin"
+                    && matches!(self.queries.compiler, super::target::Compiler::Clang(..))
+                    && input.front().is_some_and(|t| t.is_punct("("))
+                    && input.get(2).is_some_and(|t| t.is_punct(")"))
+                    && let Some(arg) = input.get_mut(1)
+                {
+                    arg.paint();
                 }
             }
             self.emit(&mut out, t, &conds, directives);
@@ -3534,8 +3547,8 @@ impl Preprocessor {
                     && self.unit_gcc.is_some_and(|major| major <= GCC_SANITIZERS_KNOWN)))
     }
 
-    /// The value of a feature query. Except for a header found or a feature
-    /// known to be off, it is an atom of the unit (see [`Atoms`]).
+    /// The value of a feature query. An undecided answer is an atom
+    /// of the unit (see [`Atoms`]).
     fn query_opaque(&mut self, which: &str, inner: &[Token], cur: Option<&Path>) -> Opaque {
         let text = |ts: &[Token]| ts.iter().map(Token::text).collect::<Vec<_>>().join(" ");
         let mut key = format!("{which}({})", text(inner));
@@ -3565,27 +3578,34 @@ impl Preprocessor {
                     };
                 }
             }
-        } else if matches!(which, "__has_feature" | "__has_extension")
-            && let [a] = inner
-            && let Some(name) = a.ident()
-            && !self.operand_is_macro(name)
-            && self.feature_off(which, name)
-        {
-            return Opaque {
-                text: key,
-                candidates: vec![Some(0)],
-                actual: Some(0),
-                dep: 0,
-                tokdep: inner.iter().fold(0, |d, t| d | t.dep),
-                native: None,
-            };
         } else if let [a] = inner
             && let Some(name) = a.ident()
-            && self.operand_is_macro(name)
         {
-            // (Which name the compiler asks of depends on the macro's definition here.)
-            let body = self.macros.get(name).map(|m| text(&m.body)).unwrap_or_default();
-            key = format!("{which}({name}={body})");
+            if self.operand_is_macro(name) {
+                // Which name the compiler asks of depends on the macro's definition here.
+                let body = self.macros.get(name).map(|m| text(&m.body)).unwrap_or_default();
+                key = format!("{which}({name}={body})");
+            } else {
+                let answer = match which {
+                    "__has_builtin" if !self.settled.contains(which) && !self.mdep.contains_key(name) => {
+                        self.queries.has_builtin(name)
+                    }
+                    "__has_feature" | "__has_extension" if self.feature_off(which, name) => Some(false),
+                    _ => None,
+                };
+                if let Some(value) = answer.map(i64::from) {
+                    // The operator can itself have been formed by token pasting.
+                    self.compiler_consulted |= self.compiler_names.contains(which);
+                    return Opaque {
+                        text: key,
+                        candidates: vec![Some(value)],
+                        actual: Some(value),
+                        dep: 0,
+                        tokdep: a.dep,
+                        native: None,
+                    };
+                }
+            }
         }
         let (i, bit) = self.atoms.atom(&key);
         let present = self.atoms.value(i, self.flips);
