@@ -958,11 +958,19 @@ Callers can then use those proofs even if the deadline cuts the run short.
 
 Under `--timeout`, application functions start in order of increasing code size
 (or of the time the cache recorded for them), so the deadline cuts the most
-expensive work. Without `--timeout` the longest start first, and checks of
-callees run after the functions. With `--timeout` and both marked and unmarked
-application functions to verify, there are two queues. The first holds the
-marked functions and their copies. Once those finish, workers begin the
-rounds of checks for callees that receive secrets from marked functions.
+expensive work. Without `--timeout` the longest start first in each queue.
+
+When both marked and unmarked application functions need verification,
+`--timeout` puts marked functions and their copies in the first queue.
+Without a deadline, the first queue also includes callers, callees,
+functions whose addresses are taken and functions with copies or aliases.
+This gives the callee checks the results they need to explain a mismatch.
+Independent functions can run alongside the checks when callee checking
+is enabled and the first queue can fill the requested pool of two or more
+workers. Otherwise the workers start on all functions together.
+
+Once the first queue finishes, workers begin the rounds of checks for
+callees that receive secrets from marked functions.
 Checks have priority. Idle workers can take functions from the second queue,
 which holds every other function. The same pool of up to `-j` workers
 handles the current round and the second queue. A worker can reuse memory
@@ -974,7 +982,7 @@ memory is available, so a newly queued check takes priority. Jobs already in
 progress keep running if the budget shrinks. With just one worker or memory
 slot, no other function starts before the checks are over.
 
-This first part gets at most half of the time left when it starts. Each check
+Under `--timeout`, this first part gets at most half of the time left when it starts. Each check
 of a callee gets at most an eighth of what is left of that half. A check that
 the clock cut short gets an eighth of that when a later round makes it again,
 so that one slow function does not hold up every round. Late in a long run such
@@ -998,7 +1006,7 @@ between two of their rounds, while one of them is made, or before a check that
 its share cut short is made once more. Callees are then not checked for the
 secrets a marked function gives them, in a run that may have most of its time
 left. Once the second queue is over, the checks are made with the time the run
-has left, as a run without `--timeout` makes them, after every function. The
+has left, after every function. The
 checks that the first part made to their end are not made again: their results
 are used, and the time goes to the others. A check that the clock cut in the
 first part is made again; where it cannot be, or the clock cuts it again before
@@ -1049,7 +1057,7 @@ meanwhile, and the check of the round does not wait for it. The two can
 briefly overlap while the stopped check exits. Nothing is made ahead with
 `-j 1` or once the deadline of the run is reached.
 
-Under `--timeout`, a check can also start ahead while workers verify other
+A check can also start ahead while workers verify other
 functions. The planner reserves the second queue's share of the workers,
 up to half, even between jobs. It uses only the capacity left under both
 the worker count and the memory budget. With eight workers and six memory

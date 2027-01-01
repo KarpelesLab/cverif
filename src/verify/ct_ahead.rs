@@ -46,7 +46,7 @@
 //!
 //! The checks of a round go first: one that finds every thread busy stops a check made
 //! ahead to have its place. Nothing is made ahead once the run's deadline is reached
-//! or with one thread. When workers also verify other functions under `--timeout`,
+//! or with one thread. When workers also verify other functions,
 //! those functions keep their share of the pool (see `SpareState::check_capacity`).
 //!
 //! A check made ahead is work that nothing may come to need, and memory is for what the run

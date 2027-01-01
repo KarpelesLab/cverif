@@ -35,13 +35,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// The hooks of the rounds: none is taken from the environment of the tests.
-const HOOKS: [&str; 6] = [
+const HOOKS: [&str; 7] = [
     "CVERIF_CT_AHEAD",
     "CVERIF_CT_HOLD",
     "CVERIF_CT_CUT_AFTER",
     "CVERIF_CT_SHARE_MS",
     "CVERIF_CT_GIVE_UP",
     "CVERIF_TIMING",
+    "CVERIF_TEST_SPAWN_FAIL",
 ];
 
 fn root() -> &'static Path {
@@ -151,6 +152,8 @@ struct Run {
     /// The lines of the progress log about the checks of constant time, for each placement
     /// of the object (a relocatable object is verified in two).
     checks: Vec<Vec<Line>>,
+    /// Ordinary function starts before the first round, per placement.
+    initial: Vec<usize>,
 }
 
 impl Run {
@@ -212,10 +215,12 @@ fn run(obj: &Path, leaks: bool, jobs: usize, args: &[&str], hooks: &[(&str, &str
     let written = std::fs::read_to_string(&log).unwrap_or_else(|e| panic!("{}: {e}", log.display()));
     let _ = std::fs::remove_file(&log);
     let mut checks = vec![Vec::new()];
+    let mut initial = vec![0];
     let mut previous = 0;
     for line in written.lines().map(Line::parse) {
         if line.is("event", "end") {
             checks.push(Vec::new());
+            initial.push(0);
         } else {
             let elapsed = line
                 .get("elapsed_ms")
@@ -229,13 +234,17 @@ fn run(obj: &Path, leaks: bool, jobs: usize, args: &[&str], hooks: &[(&str, &str
             previous = elapsed;
             if line.is("phase", "ct") {
                 checks.last_mut().unwrap().push(line);
+            } else if line.is("event", "start") && checks.last().unwrap().is_empty() {
+                *initial.last_mut().unwrap() += 1;
             }
         }
     }
     assert!(checks.pop().is_some_and(|rest| rest.is_empty()), "no end: {written}");
+    initial.pop();
     Run {
         report: timeless(&text),
         checks,
+        initial,
     }
 }
 
@@ -353,6 +362,22 @@ fn rounds_and_workers_sample_the_memory_budget() {
                 assert!((1..=8).contains(&slots), "{}", line.text);
             }
         }
+    }
+}
+
+#[test]
+fn independent_functions_can_overlap_rounds_without_a_run_deadline() {
+    let dir = dir("no-deadline");
+    let Some(obj) = build(&dir, false) else { return };
+    let plain = run(&obj, false, 1, &[], &[]);
+    assert_eq!(plain.initial, [16, 16]);
+    // Leave only one worker in the shared pool so an ordinary job
+    // cannot race the first round's progress event. All 15 functions
+    // in the chains run first. Only the unrelated leaf can wait.
+    for (jobs, starts) in [(2, 15), (4, 15), (16, 16)] {
+        let r = run(&obj, false, jobs, &[], &[("CVERIF_TEST_SPAWN_FAIL", "2")]);
+        assert_eq!(r.initial, [starts, starts], "-j {jobs}");
+        assert_eq!(r.report, plain.report, "-j {jobs}");
     }
 }
 

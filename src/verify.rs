@@ -160,7 +160,7 @@ pub struct Options {
     source_calls: Option<(u32, std::sync::Arc<crate::c::callers::Callers>)>,
 }
 
-/// With a run deadline and functions marked constant time, the marked functions and the
+/// In a run with two queues, the marked functions and the
 /// checks of the functions they give secrets to (the first part, see `verify_placed`) come
 /// before every other function.  They do not always keep every worker busy: a round of
 /// checks ends with its slowest one.  So the other functions are started on the workers the
@@ -23335,14 +23335,47 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         outcome
     };
     let priority = priority_library_jobs(prog, image, &env, opts, &todo);
-    // With a run deadline, the functions marked constant time go first: they,
-    // their copies and every callee they give secrets to (`ct_auto`) are settled
-    // before the other functions are started, so that the deadline cuts those (#181).
-    let marked = |fid: u32| (opts.ct_spec.as_ref()).is_some_and(|s| s.is_ct(&prog.funcs[fid as usize].name));
-    let (now, later) = match opts.deadline {
-        Some(_) if todo.iter().any(|&f| marked(f)) => todo.iter().partition(|&&f| marked(f)),
-        _ => (todo.clone(), Vec::new()),
+    // A deadline gives marked functions priority (#181). Without one,
+    // only independent functions can wait for the second queue. The
+    // rounds must see the ordinary results of callees, including any
+    // mismatch, and the callers that settle private conventions (#267).
+    let marked = |fid: u32| {
+        opts.ct_spec
+            .as_ref()
+            .is_some_and(|s| s.is_ct(&prog.funcs[fid as usize].name))
     };
+    let (now, later): (Vec<u32>, Vec<u32>) = if !todo.iter().any(|&f| marked(f)) {
+        (todo.clone(), Vec::new())
+    } else if opts.deadline.is_some() {
+        todo.iter().partition(|&&f| marked(f))
+    } else if jobs > 1 && !opts.ct.no_callees {
+        let linked: HashSet<u32> = env
+            .callers
+            .callers
+            .iter()
+            .flatten()
+            .chain(env.alias_of.iter().flatten())
+            .chain(env.copies.values())
+            .copied()
+            .collect();
+        let (now, later): (Vec<_>, _) = todo.iter().copied().partition(|&fid| {
+            let i = fid as usize;
+            marked(fid)
+                || !env.callers.direct_in_read[i]
+                || !env.callers.callers[i].is_empty()
+                || linked.contains(&fid)
+                || env.clones.contains_key(&fid)
+        });
+        // A short initial queue would leave workers idle.
+        if now.len() >= jobs {
+            (now, later)
+        } else {
+            (todo.clone(), Vec::new())
+        }
+    } else {
+        (todo.clone(), Vec::new())
+    };
+    let later: HashSet<u32> = later.into_iter().collect();
     unfinished.store(now.len() as isize, std::sync::atomic::Ordering::Relaxed);
     // The marked functions and the checks of their callees get at most half of the
     // time left: the other functions keep the rest, and what the first leave unused.
@@ -23392,7 +23425,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     if !later.is_empty() {
         let mut ran = std::mem::take(&mut outs).into_iter();
         outs = (todo.iter())
-            .map(|&f| match marked(f) {
+            .map(|&f| match !later.contains(&f) {
                 true => ran.next().expect("every marked function was run"),
                 false => not_started(prog, image, &env, f, None, opts),
             })
@@ -23506,14 +23539,20 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             );
         }
     } else {
-        // The later queue: every function still waiting, cheapest first, then their copies.
+        // The later queue: every function still waiting, then their copies.
+        // As in the initial queue, the longest go first without a deadline.
         // Its functions start now, on the workers that the checks of callees leave idle
         // (`Spare`: one pool of threads makes both), and have every worker once those are
         // over.  A function they verify that the checks of callees settle as well keeps
         // the result of those checks.
         use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
         let mut order: Vec<u32> = (0..todo.len() as u32).filter(|&i| waiting(&outs[i as usize])).collect();
-        order.sort_by_key(|&i| code_size(image, &env, todo[i as usize]));
+        let size = |i: u32| code_size(image, &env, todo[i as usize]);
+        if cheap_first {
+            order.sort_by_key(|&i| size(i));
+        } else {
+            order.sort_by_key(|&i| std::cmp::Reverse(size(i)));
+        }
         unfinished.store(order.len() as isize, Relaxed);
         let spare = std::sync::Arc::new(Spare::new(jobs, order.len()));
         let stage = Options {
@@ -23593,7 +23632,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             // (The callees settled with the marked functions are done: the log says so.
             // Written here once they are, not by a worker at work on them: it names none.)
             for (i, (o, &fid)) in outs.iter().zip(&todo).enumerate() {
-                if !marked(fid) && !waiting(o) {
+                if later.contains(&fid) && !waiting(o) {
                     settled[i].store(true, Relaxed);
                     if progress.on() && !logged[i].load(Relaxed) {
                         progress.start(&o.report.name, o.report.addr, None);
@@ -23717,7 +23756,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             private_conventions(prog, image, &env, opts, &todo, &mut outs[..n], Some(&helpers));
             // (Their copies: those that neither queue verified.)
             let copies: Vec<usize> = (n..outs.len())
-                .filter(|&k| !marked(fids[k]) && !more.iter().any(|c| Some(c.0) == ats[k]))
+                .filter(|&k| later.contains(&fids[k]) && !more.iter().any(|c| Some(c.0) == ats[k]))
                 .collect();
             let addrs: Vec<u32> = copies.iter().filter_map(|&k| ats[k]).collect();
             for (k, o) in copies.into_iter().zip(run_jobs(&addrs, opts.jobs, copy)) {

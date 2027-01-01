@@ -117,3 +117,9 @@ CT uint32_t ct_slow(SECRET uint32_t k)
 {
     return h_slow(k) - 1;
 }
+
+/* Neither a callee nor a caller of any other function. */
+uint32_t independent(uint32_t x)
+{
+    return x + 5;
+}
