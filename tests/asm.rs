@@ -1450,6 +1450,51 @@ fn assertion_records_pc_and_return_address() {
     }
 }
 
+/// #310. The implicit input to the mov and a file-scope register variable
+/// both read the incoming r9. Reading r8 instead must change the result.
+#[test]
+fn inline_mov_reads_incoming_r9() {
+    if !have(GCC) {
+        return;
+    }
+    let source = r#"
+        unsigned read_base(void) {
+            unsigned out;
+            __asm__ volatile("mov %0, r9" : "=r"(out));
+            return out;
+        }
+    "#;
+    let src = tmp("inline_r9.c");
+    let named = tmp("named_r9.c");
+    let changed = tmp("inline_r8.c");
+    std::fs::write(&src, source).unwrap();
+    std::fs::write(
+        &named,
+        r#"
+        register unsigned base __asm__("r9");
+        unsigned read_base(void) { return base; }
+    "#,
+    )
+    .unwrap();
+    std::fs::write(&changed, source.replace("r9", "r8")).unwrap();
+    for cpu in ["cortex-m0", "cortex-m3"] {
+        let obj = compile(GCC, &src, cpu, "-Os", &["-std=gnu11"]);
+        let other = compile(GCC, &changed, cpu, "-Os", &["-std=gnu11"]);
+        let r = check(&other, &src);
+        assert_eq!(r.funcs.len(), 1, "{cpu}");
+        assert!(
+            matches!(r.funcs[0].status, Status::Mismatch(_)),
+            "{cpu}: {:?}",
+            r.funcs[0].status
+        );
+        for input in [&named, &src] {
+            let r = check(&obj, input);
+            assert_eq!(r.funcs.len(), 1, "{cpu} {input:?}");
+            assert_eq!(r.funcs[0].status, Status::Proved, "{cpu} {input:?}: {}", describe(&r));
+        }
+    }
+}
+
 #[test]
 fn file_scope_register_inputs_are_not_linker_symbols() {
     let check = |src: &str, image: &Image| {
