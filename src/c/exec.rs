@@ -15669,8 +15669,11 @@ impl<'a> CExec<'a> {
                 && ev.name == name
                 && ev.asm.is_none()
                 && ev.args.len() == vals.len()
-                && ev.args.iter().zip(vals).all(|(a, b)| a.0 == b.0)
                 && same(ev.origin.map(|o| o.0))
+                && (ev.args.iter().zip(vals).all(|(a, b)| a.0 == b.0)
+                    || (callee.is_some()
+                        && ev.plain_pure_call(ctx)
+                        && ev.args.iter().zip(vals).all(|(a, b)| ctx.same_pure_arg(a.0, b.0))))
             {
                 return ev.ret.map(|r| r.0);
             }

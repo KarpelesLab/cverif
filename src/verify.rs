@@ -7685,9 +7685,11 @@ fn model_atomic_call(
     Ok(true)
 }
 
-/// A call of a pure library function the binary made and the source matched.
+/// A call of a pure function the binary made and the source matched.
 struct PureSeen {
     name: String,
+    /// The definition matched by a direct call with plain register arguments.
+    own: Option<u32>,
     /// The argument registers at the call.
     args: Vec<T>,
     /// The value it returned (the source's symbol).
@@ -7944,7 +7946,7 @@ fn not_its_memory(ctx: &mut Ctx, job: &Job, m: &Machine, ev: &Event) -> bool {
 /// The earlier call whose value a call of `name` the binary makes now to `called` is (see
 /// `pure_repeat`), with `helpers` routines modelled so far that were no such call.
 fn pure_repeat_of<'s>(
-    ctx: &Ctx,
+    ctx: &mut Ctx,
     job: &Job,
     m: &Machine,
     (name, called): (&str, Option<u32>),
@@ -7961,15 +7963,15 @@ fn pure_repeat_of<'s>(
     // (The source's events since are calls of pure functions too, which change nothing.)
     let only_pure = |from: usize| (events.get(from..k)).is_some_and(|e| e.iter().all(|e| pure_event(job, e)));
     // (The private objects the call can read.)
-    let reach = |n: usize| {
+    let reach = |ctx: &Ctx, n: usize| {
         let mut r: Vec<T> = (m.mem.exposed.iter()).filter_map(|e| ctx.region(e.base)).collect();
         for &a in &m.regs[..n] {
             r.extend(ctx.address_bases(a).into_iter().filter_map(|b| ctx.region(b)));
         }
         r
     };
-    let unchanged = |s: &PureSeen| {
-        let reach = reach(s.args.len());
+    let unchanged = |ctx: &Ctx, s: &PureSeen| {
+        let reach = reach(ctx, s.args.len());
         let count = |m: &HashMap<T, u64>, r: &T| m.get(r).copied().unwrap_or(0);
         (s.private.keys().chain(m.mem.private_stores.keys()))
             .all(|r| !reach.contains(r) || count(&s.private, r) == count(&m.mem.private_stores, r))
@@ -7981,8 +7983,11 @@ fn pure_repeat_of<'s>(
             && only_pure(s.next)
             && s.helpers == helpers
             && s.stores == m.mem.stores
-            && s.args.iter().enumerate().all(|(i, &a)| m.regs[i] == a)
-            && unchanged(s)
+            && (s.args == m.regs[..s.args.len()]
+                || (s.own.is_some()
+                    && s.own == own_definition(job, called)
+                    && s.args.iter().zip(&m.regs).all(|(&a, &b)| ctx.same_pure_arg(a, b))))
+            && unchanged(ctx, s)
     })
 }
 
@@ -10367,6 +10372,7 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
         for (name, args, r) in &init.m_pures {
             pure_seen.push(PureSeen {
                 name: name.clone(),
+                own: None,
                 args: args.clone(),
                 ret: *r,
                 next: 0,
@@ -10771,15 +10777,11 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 job.trace.borrow_mut().1 = k;
                 // (the callee reads its arguments: where it is the function the source calls
                 // here, those in the registers its words take, r0 to r3 otherwise)
-                let words = cx.events.get(k).filter(|ev| ev.name == name).and_then(|ev| {
-                    let plain = ev.args.len() <= 4
-                        && ev.args.iter().all(|a| ctx.tm.width(a.0) <= 32)
-                        && !ev.fp.variadic
-                        && !ev.fp.unmodelled
-                        && ev.fp.groups.len() == ev.args.len()
-                        && ev.fp.groups.iter().all(|g| *g == (1, None));
-                    plain.then_some(ev.args.len())
-                });
+                let words = cx
+                    .events
+                    .get(k)
+                    .filter(|ev| ev.name == name)
+                    .and_then(|ev| ev.plain_register_args(ctx).then_some(ev.args.len()));
                 m.note_read(words.map_or(0x000f, |n| (1u16 << n) - 1));
                 let name = if name.starts_with('?') {
                     unify_call(job, &name, cx.events.get(k))?
@@ -11762,6 +11764,11 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                 {
                     pure_seen.push(PureSeen {
                         name: name.clone(),
+                        own: ev.origin.map(|o| o.0).filter(|&fid| {
+                            own && ev.plain_pure_call(ctx)
+                                && job.call_map.borrow().is_none()
+                                && own_definition(job, called) == Some(fid)
+                        }),
                         args,
                         ret: r,
                         next: k,

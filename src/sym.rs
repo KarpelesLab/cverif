@@ -4719,6 +4719,21 @@ impl Ctx {
         out
     }
 
+    /// Arguments of a read-only call may have different terms but be equal on
+    /// this path (#305). Use only an explicit equality, without a solver query.
+    /// Keep term identity for private addresses: the checks for intervening
+    /// stores use the objects reachable from the current argument.
+    pub(crate) fn same_pure_arg(&mut self, a: T, b: T) -> bool {
+        if a == b {
+            return true;
+        }
+        if self.tm.width(a) != 32 || self.tm.width(b) != 32 {
+            return false;
+        }
+        let eq = self.tm.eq(a, b);
+        (self.tm.is_true(eq) || self.pc.contains(&eq)) && !self.mentions_private(a) && !self.mentions_private(b)
+    }
+
     /// Does `t` mention the address of a private object?
     pub fn mentions_private(&self, t: T) -> bool {
         let mut seen = FxHashSet::default();
@@ -5011,6 +5026,29 @@ pub struct Event {
     /// front end reads no assignment of one): the binary makes the same call only with each
     /// of these registers as its own code found it (see `CExec::call_registers`).
     pub(crate) regs: Vec<(u8, T)>,
+}
+
+impl Event {
+    /// One core register per argument, starting at r0.
+    pub(crate) fn plain_register_args(&self, ctx: &Ctx) -> bool {
+        self.args.len() <= 4
+            && self.args.iter().all(|a| ctx.tm.width(a.0) <= 32)
+            && !self.fp.variadic
+            && !self.fp.unmodelled
+            && self.fp.groups.len() == self.args.len()
+            && self.fp.groups.iter().all(|g| *g == (1, None))
+    }
+
+    /// For path-equal arguments, require a direct call with no additional
+    /// register inputs and a result that the binary can reuse in r0.
+    pub(crate) fn plain_pure_call(&self, ctx: &Ctx) -> bool {
+        !self.library
+            && !self.builtin
+            && self.regs.is_empty()
+            && self.fp.ret.is_none()
+            && self.ret.is_some_and(|(r, _)| ctx.tm.width(r) <= 32)
+            && self.plain_register_args(ctx)
+    }
 }
 
 /// What the hard-float calling convention needs to know about a call beyond the argument words.

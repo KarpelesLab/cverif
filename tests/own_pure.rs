@@ -13,7 +13,7 @@
 //! `fmt4` (other arguments).  Mutants that are not proved: one call where the callee counts
 //! its calls, one call across the store, and the first call's value for another argument.
 //!
-//! The tests skip themselves when a cross compiler is not installed.
+//! Tests needing a cross compiler skip themselves when it is not installed.
 
 #[path = "support/cc_cache.rs"]
 mod cc_cache;
@@ -411,6 +411,58 @@ fn check(obj: &Path, src: &Path) -> Vec<(String, Status)> {
 
 fn status<'a>(r: &'a [(String, Status)], name: &str) -> &'a Status {
     &r.iter().find(|f| f.0 == name).expect("verified").1
+}
+
+/// GCC 16 -O2 keeps all three calls on the path x == y (#305). The source
+/// reuses the pre-loop call in the first pass, then swaps x and y. The second
+/// pass must see that same value, even though the register now holds y.
+#[test]
+fn a_repeated_call_after_swapping_equal_arguments() {
+    let source = r#"
+        struct item { unsigned flags, active; };
+        typedef const struct item * const *key;
+        __attribute__((noipa)) const struct item *lookup(key x) { return *x; }
+        int same(key x, key y) {
+            if (x == y && !(lookup(x)->flags & 4)) return 1;
+            for (unsigned i = 0; i < 2; ++i) {
+                const struct item *a = lookup(x);
+                if (a->active) return 0;
+                key t = x; x = y; y = t;
+            }
+            return x == y;
+        }
+    "#;
+    let mut code: [u16; 34] = [
+        0x6800, 0x4770, 0x4288, 0xb570, 0x4604, 0x460d, 0xd011, 0x2602, 0x4620, 0xf7ff, 0xfff5, 0x6843, 0x4622, 0xb98b,
+        0x2e01, 0xd104, 0x1b60, 0xfab0, 0xf080, 0x0940, 0xbd70, 0x462c, 0x2601, 0x4615, 0xe7ee, 0xf7ff, 0xffe5, 0x6803,
+        0x075b, 0xd4e8, 0x2001, 0xbd70, 0x2000, 0xbd70,
+    ];
+    let run = |code: &[u16], only: bool| {
+        let bytes: Vec<_> = code.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mut image = cverif::image::Image::from_raw(&bytes, 0x10000, "10000 4 T lookup\n10004 40 T same\n").unwrap();
+        image.profile = cverif::thumb::arch::Profile::from_cpu("cortex-m4").unwrap();
+        let copts = cverif::c::Options::for_image(&image);
+        let prog = cverif::c::parse_text("same.c", source, &copts).expect("parse C");
+        let mut opts = Options::default();
+        opts.jobs = 1;
+        opts.work_limit = 10_000;
+        if only {
+            opts.only.push("same".into());
+        }
+        let r = verify(&prog, &image, &opts);
+        r.funcs.into_iter().find(|f| f.name == "same").unwrap()
+    };
+    for only in [true, false] {
+        let f = run(&code, only);
+        assert_eq!(f.status, Status::Proved);
+        // The caller must verify modularly, without retrying by inlining lookup.
+        assert!(f.modulo.iter().any(|m| m.0 == "lookup"), "{:?}", f.modulo);
+        assert_eq!(f.unconditional, !only);
+    }
+    // Shift by six instead of five after clz: return zero even on the path
+    // where the arguments are equal and both passes reached the end.
+    code[19] = 0x0980;
+    assert!(matches!(run(&code, false).status, Status::Mismatch(_)));
 }
 
 /// Ten divisions by ten exhaust a word, but nine can leave a nonzero
