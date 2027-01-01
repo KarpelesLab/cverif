@@ -8657,6 +8657,12 @@ impl<'a> CExec<'a> {
                 continue;
             }
             if e.dyn_size.is_none() && size > e.size {
+                // The access cannot fit anywhere inside this local. The
+                // other possibility below still applies to the entire
+                // range, including a copy starting just before it (#308).
+                if e.size != 0 {
+                    self.assume_disjoint(ctx, addr, size, e.base, e.size)?;
+                }
                 continue;
             }
             // Where the access was computed from a root by going forward a known number of

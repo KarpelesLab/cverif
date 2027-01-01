@@ -7058,6 +7058,37 @@ fn copy_from_a_pointer_a_callee_wrote() {
     }
 }
 
+/// A 65-byte block cannot overlap either eight-byte descriptor, even
+/// when an opaque call supplies the pointer (#308). It can be the entire
+/// array passed to lookup. Check that path still observes the last byte.
+#[test]
+fn copy_larger_than_the_exposed_locals() {
+    let src = corpus("large_copy.c");
+    let flags = ["-O2", "-ffreestanding"];
+    let cc = &GCC_M7;
+    if !have(cc) {
+        return;
+    }
+    let r = check(&build(cc, &src, &flags), &src);
+    let text = assembly(cc, &src, &flags);
+    for name in ["packet", "exact"] {
+        assert_eq!(func(&r, name).status, Status::Proved, "{name}\n{}", describe(&r));
+        if function_text(&text, name).contains("\tbl\tmemcpy") {
+            let image = build_edited(cc, &src, &flags, |t| {
+                in_function(t, name, |f| {
+                    replace_nth(f, "\tbl\tmemcpy", "\tmovs\tr2, #64\n\tbl\tmemcpy", 0)
+                })
+            });
+            let r = check(&image, &src);
+            assert!(
+                matches!(func(&r, name).status, Status::Mismatch(_)),
+                "{name} short copy\n{}",
+                describe(&r)
+            );
+        }
+    }
+}
+
 /// Issue #127: an array of run-time size, 32 bytes an element, allocated after a loop
 /// (`sub rX, rX, n, lsl #5; mov sp, rX`).  Whether the value written to the stack pointer is
 /// a multiple of 4 is read off the term (the entry stack pointer, a multiple of 8, less a
