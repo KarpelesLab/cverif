@@ -400,7 +400,8 @@ pub struct Expr {
 #[non_exhaustive]
 pub enum EK {
     Const(u64),
-    /// A file-scope GNU register variable, read at function entry.
+    /// The entry value of a callee-saved register, named by a GNU
+    /// file-scope register variable or read by an initial inline move.
     EntryReg(u8),
     /// `&&label` in the initializer of a static object of the function the label is in.
     LabelAddr(Rc<str>),

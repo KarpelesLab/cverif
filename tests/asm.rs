@@ -1496,6 +1496,42 @@ fn inline_mov_reads_incoming_r9() {
 }
 
 #[test]
+fn inline_entry_move_requires_a_direct_read() {
+    let src = r#"unsigned f(void) {
+        unsigned out;
+        asm volatile("mov %0, r9" : "=r"(out));
+        return out;
+    }"#;
+    for r in 4..=11 {
+        let code = [0x4600 | r << 3, 0x4770]; // mov r0, rN; bx lr
+        assert_eq!(status_of(&src.replace("r9", &format!("r{r}")), &code), Status::Proved);
+    }
+    let code = [0x4648, 0x4770];
+    let named = src
+        .replace("mov %0, r9", "MOV %[v], SB")
+        .replace(": \"=r\"", ": [v] \"=l\"");
+    assert_eq!(status_of(&named, &code), Status::Proved);
+    // The returned value still matches, but the binary replaced r9 with r1.
+    assert!(matches!(status_of(src, &[0x4648, 0x4689, 0x4770]), Status::Mismatch(_)));
+    for other in [
+        src.replace("%0", "r0"),
+        src.replace("unsigned out", "register unsigned out asm(\"r9\")"),
+        src.replace("asm volatile", "asm volatile(\"mov r9, r0\" ::: \"r9\"); asm volatile"),
+        src.replace("mov %0, r9", "mov %0, r9; nop"),
+        src.replace("(out)", "(out) : : \"memory\""),
+    ] {
+        let status = status_of(&other, &code);
+        assert!(
+            matches!(status, Status::Mismatch(_) | Status::Unsupported(_)),
+            "{other}: {status:?}"
+        );
+    }
+    // A caller need not reserve r9, even if the binary inlines the reader.
+    let caller = src.replace("f(void)", "read_base(void)") + "unsigned f(void) { return read_base(); }";
+    assert!(matches!(status_of(&caller, &code), Status::Unsupported(why) if why.contains("register inputs")));
+}
+
+#[test]
 fn file_scope_register_inputs_are_not_linker_symbols() {
     let check = |src: &str, image: &Image| {
         let p = cverif::c::parse_text("index.c", src, &cverif::c::Options::for_image(image)).unwrap();

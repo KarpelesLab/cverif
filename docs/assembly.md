@@ -340,6 +340,25 @@ writes inline assembly for Thumb-1 targets (Cortex-M0) in the old *divided* synt
 `add r0, r1` sets the flags; clang, and GCC for Thumb-2, use unified syntax; `.syntax`
 directives in the text are honoured. The assembler is tested against GNU as in both syntaxes.
 
+One direct register read has an explicit meaning at function entry. For example,
+
+```c
+unsigned read_base(void) {
+    unsigned out;
+    __asm__ volatile("mov %0, r9" : "=r"(out));
+    return out;
+}
+```
+
+Here cverif compares the result with the incoming value of `r9` and checks
+that the binary preserves the register. The move must be the first operation
+in a non-naked function with no calls or other assembly. It can read `r4`
+through `r11` into a single ordinary 32-bit integer local with constraint
+`=r`, `=l` or `=h`, with no inputs or clobbers. A named output works too.
+The move itself does not reserve a register in callers. A call to the reader
+requires the same register guarantees as a [file-scope register
+variable](#gnu-file-scope-register-variables), including when inlined.
+
 For a Thumb `mov Rd, pc` into `r0` through `r12`, cverif pairs the read
 with the instruction reached on that path in the binary. The result is the
 instruction address plus four, even at a halfword offset. An assertion

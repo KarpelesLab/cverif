@@ -4807,23 +4807,34 @@ impl<'a> Parser<'a> {
         } else {
             body
         };
-        let cfg = super::lower::lower(self.prog, id, &Stmt { kind: body, loc })?;
+        let mut cfg = super::lower::lower(self.prog, id, &Stmt { kind: body, loc })?;
         self.prog.register_inputs.remove(&id);
+        fn uses(e: &Expr, test: fn(&EK) -> bool) -> bool {
+            test(&e.kind) || e.children().into_iter().any(|child| uses(child, test))
+        }
+        let call_or_asm = |e: &Expr| uses(e, |k| matches!(k, EK::Call(..) | EK::Asm(_) | EK::AsmBlock(_)));
         if self.uses_entry_reg {
             // Inspect the lowered body. A name in sizeof or a discarded
             // branch need not turn into an implicit register input.
-            fn uses(e: &Expr, test: fn(&EK) -> bool) -> bool {
-                test(&e.kind) || e.children().into_iter().any(|child| uses(child, test))
-            }
             if cfg.exprs().any(|e| uses(e, |k| matches!(k, EK::EntryReg(_)))) {
                 self.prog.register_inputs.insert(id);
-                if cfg
-                    .exprs()
-                    .any(|e| uses(e, |k| matches!(k, EK::Call(..) | EK::Asm(_) | EK::AsmBlock(_))))
-                {
+                if cfg.exprs().any(call_or_asm) {
                     return err(loc, "file-scope register variable with calls or inline assembly");
                 }
             }
+        }
+        // A single move at entry can explicitly read a saved register without
+        // declaring a variable for it. Use the same input and call checks as
+        // for a GNU register variable, without reserving it in the caller.
+        if !self.cur_naked
+            && let Some(first) = cfg.blocks[0].ops.first()
+            && let OpKind::Eval(e) = &first.kind
+            && let EK::Asm(a) = &e.kind
+            && let Some(read) = entry_register_move(self.prog, a, e.loc)
+            && !cfg.exprs().skip(1).any(call_or_asm)
+        {
+            cfg.blocks[0].ops[0].kind = OpKind::Eval(read);
+            self.prog.register_inputs.insert(id);
         }
         self.prog.funcs[id as usize].body = Some(cfg);
         self.prog.funcs[id as usize].file_regs = self.file_regs;
@@ -8999,6 +9010,45 @@ impl<'a> Parser<'a> {
             _ => None,
         }
     }
+}
+
+/// Recognize a direct copy from a callee-saved register. Check the template
+/// before substitution: a literal destination such as r0 might just happen
+/// to be the register chosen for an otherwise unused output.
+fn entry_register_move(p: &Program, a: &Asm, loc: Loc) -> Option<Expr> {
+    let [out] = a.outputs.as_slice() else { return None };
+    let ty = out.expr.ty;
+    if !a.inputs.is_empty()
+        || !a.clobbers.is_empty()
+        || out.reg.is_some()
+        || !matches!(out.constraint.as_str(), "=r" | "=l" | "=h")
+        || !matches!(out.expr.kind, EK::Local(_))
+        || !matches!(p.ty(ty), Type::Int { size: 4, .. })
+        || p.unqual(ty) != ty
+    {
+        return None;
+    }
+    let (op, args) = a.template.trim().split_once(char::is_whitespace)?;
+    let (dst, src) = args.split_once(',')?;
+    let dst = dst.trim();
+    let named = dst.strip_prefix("%[").and_then(|s| s.strip_suffix(']'));
+    if !op.eq_ignore_ascii_case("mov") || (dst != "%0" && (named.is_none() || named != out.name.as_deref())) {
+        return None;
+    }
+    let r = crate::thumb::assembler::reg_of(&src.trim().to_ascii_lowercase())?;
+    if !(4..=11).contains(&r) {
+        return None;
+    }
+    let value = Expr {
+        kind: EK::EntryReg(r),
+        ty,
+        loc,
+    };
+    Some(Expr {
+        kind: EK::Assign(Box::new(out.expr.clone()), Box::new(value)),
+        ty,
+        loc,
+    })
 }
 
 /// The template of an inline assembly statement with `reg` in place of its operand
