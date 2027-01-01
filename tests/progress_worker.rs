@@ -100,9 +100,8 @@ fn string(text: &str) -> Option<(String, &str)> {
 }
 
 /// The rounds of a log (a relocatable object is verified in two placements): the lines of
-/// each, without the `end` that closes it.  The lines of the results, that is: the two that
-/// each check of constant time has beside those (`"phase":"ct"`, issue #267) are those of
-/// no result, and `ct_rounds.rs` says what they are.
+/// each, without the `end` that closes it. Keep only results, excluding checks of
+/// constant time (`"phase":"ct"`, #267) and candidate trials (`"phase":"resolve"`, #309).
 fn rounds(log: &Path) -> Vec<Vec<Line>> {
     let text = std::fs::read_to_string(log).unwrap_or_else(|e| panic!("{}: {e}", log.display()));
     let mut all = vec![Vec::new()];
@@ -562,6 +561,80 @@ fn a_copy_of_a_function_names_its_worker() {
     names.sort();
     assert_eq!(names, ["inc", "inc @ 0x10004"]);
     assert!(by.values().all(|w| w.is_some()), "{by:?}");
+}
+
+/// A single ambiguous name is tried on the main thread even with -j 3.
+/// Two names can be tried concurrently. Each candidate gets a pair of
+/// lines before the results, even the rejected candidate for dec (#309).
+#[test]
+fn ambiguous_symbol_trials_precede_the_results() {
+    let dir = dir("resolve");
+    let inc = [0x01, 0x30, 0x70, 0x47]; // adds r0, #1; bx lr
+    let dec = [0x01, 0x38, 0x70, 0x47]; // subs r0, #1; bx lr
+    let candidates = [
+        ("inc", inc, "proved"),
+        ("inc", inc, "proved"),
+        ("inc", inc, "proved"),
+        ("dec", inc, "mismatch"),
+        ("dec", dec, "proved"),
+    ];
+    for (count, jobs) in [(1, 3), (3, 1), (3, 3), (5, 1), (5, 3)] {
+        let mut symbols = String::new();
+        let mut bytes = Vec::new();
+        let mut expected = HashMap::new();
+        let mut accepted = Vec::new();
+        for &(name, code, status) in &candidates[..count] {
+            let address = 0x10000 + bytes.len();
+            bytes.extend(code);
+            symbols.push_str(&format!("{address:x} 4 T {name}\n"));
+            if count > 1 {
+                expected.insert((name.to_string(), address.to_string()), status);
+            }
+            if status == "proved" {
+                accepted.push(address.to_string());
+            }
+        }
+        let mut source = String::from("unsigned inc(unsigned x) { return x + 1; }\n");
+        if count == 5 {
+            source.push_str("unsigned dec(unsigned x) { return x - 1; }\n");
+        }
+        std::fs::write(dir.join("copies.c"), source).unwrap();
+        std::fs::write(dir.join("copies.bin"), bytes).unwrap();
+        std::fs::write(dir.join("copies.nm"), symbols).unwrap();
+        let log = dir.join(format!("{count}-{jobs}.progress"));
+        let (out, rounds) = run(
+            cverif()
+                .current_dir(&dir)
+                .args(["--cpu", "cortex-m3", "--base", "0x10000", "--symbols", "copies.nm"])
+                .args(["-j", &jobs.to_string(), "copies.bin", "copies.c"]),
+            &log,
+        );
+        let text = std::fs::read_to_string(&log).unwrap();
+        let mut lines: Vec<_> = text.lines().map(Line::parse).collect();
+        let n = lines.iter().take_while(|l| l.get("phase") == Some("resolve")).count();
+        assert_eq!(n, 2 * expected.len(), "{text}");
+        let (trials, rest) = lines.split_at_mut(n);
+        assert!(rest.iter().all(|l| l.get("phase").is_none()), "{text}");
+        for line in trials.iter_mut() {
+            if line.event() == "done" {
+                assert_eq!(line.get("status"), expected.remove(&line.subject()), "{text}");
+                assert_eq!(line.get("cached"), Some("false"), "{text}");
+            }
+            // Check the remaining fields and worker pairing like ordinary results.
+            line.fields.retain(|(key, _)| key != "phase");
+        }
+        assert!(expected.is_empty(), "{text}");
+        let parallel = count == 5 && jobs > 1;
+        let by = workers(trials, jobs);
+        assert!(by.values().all(|w| w.is_some() == parallel), "{text}");
+        assert_eq!(rounds.len(), 1, "{text}");
+        let results = workers(&rounds[0], jobs);
+        let mut addresses: Vec<_> = results.keys().map(|key| key.1.clone()).collect();
+        addresses.sort();
+        assert_eq!(addresses, accepted, "{text}");
+        assert_eq!(verdicts(&out).len(), results.len(), "{text}");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    }
 }
 
 /// The lines of the report, without the times.
