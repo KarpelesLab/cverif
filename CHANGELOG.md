@@ -7,6 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.12](https://github.com/KarpelesLab/cverif/compare/v0.2.11...v0.2.12) - 2027-01-01
+
+### Added
+
+- *(rust)* verify length queries directly on vec! and format! ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(progress)* report how many proofs the memory budget allows ([#267](https://github.com/KarpelesLab/cverif/pull/267))
+- *(rust)* verify the length of literal format! strings ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* accept named usize constants as vec! repeat counts ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(rust)* match predicates in competing macro expression arms ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(progress)* timestamp function and round events on one clock ([#267](https://github.com/KarpelesLab/cverif/pull/267))
+- *(c)* decide generic overflow built-in queries by compiler version
+
+### Fixed
+
+- *(progress)* atomically claim the ordinary start and done pair ([#267](https://github.com/KarpelesLab/cverif/pull/267))
+- *(sat)* reject retained levels inside a discarded trail segment ([#287](https://github.com/KarpelesLab/cverif/pull/287))
+- *(verify)* keep ambiguous callback addresses independent of source order
+- *(sym)* stop source loads at the deadline during long write-log scans ([#267](https://github.com/KarpelesLab/cverif/pull/267))
+- *(verify)* give pending checks the next available worker under memory pressure ([#267](https://github.com/KarpelesLab/cverif/pull/267))
+- *(verify)* use the workers that started to divide the run deadline ([#267](https://github.com/KarpelesLab/cverif/pull/267))
+- *(verify)* share run deadlines among the workers memory allows ([#267](https://github.com/KarpelesLab/cverif/pull/267))
+- *(sat)* release consumed proof steps at the same point in replay
+- *(sat)* keep the triggering call and recordings after caught search panics
+- *(rust)* name the Cargo crate needing a saved macro expansion ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(sat)* preserve earlier replay files when a process ID is reused
+- *(rust)* resolve array lengths in crates importing GlobalAlloc ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(sat)* replay the independent checker with its original decision phase
+- *(rust)* end macro expressions before forwarded types and paths ([#264](https://github.com/KarpelesLab/cverif/pull/264))
+- *(discover)* require a verified path before assigning a name
+- *(verify)* resume queued work when running proofs release memory ([#267](https://github.com/KarpelesLab/cverif/pull/267))
+- *(verify)* follow shared Rust helper code before expanding the next call
+- *(c)* defer comparison of private malloc stores during allocator trials
+- *(c)* compare stores against the latest matching memset ([#295](https://github.com/KarpelesLab/cverif/pull/295))
+- *(loops)* classify shared input terms in one traversal
+- *(c)* track global field loads hoisted across a library copy ([#294](https://github.com/KarpelesLab/cverif/pull/294))
+
+### Performance
+
+- *(sym)* split merged comparisons on shared short-circuit operands ([#302](https://github.com/KarpelesLab/cverif/pull/302))
+- *(verify)* finish small guarded loops and compare dividends before division
+- *(verify)* overlap independent functions with rounds without --timeout ([#267](https://github.com/KarpelesLab/cverif/pull/267))
+- *(verify)* start independent checks in idle slots under --timeout ([#267](https://github.com/KarpelesLab/cverif/pull/267))
+
+### Testing
+
+- *(verify)* bound the work of halving a short in a four-iteration loop ([#302](https://github.com/KarpelesLab/cverif/pull/302))
+- *(verify)* cover same-named local callback arguments in raw and ELF images ([#301](https://github.com/KarpelesLab/cverif/pull/301))
+- *(c)* exercise a field load before memcpy with partial overlap ([#294](https://github.com/KarpelesLab/cverif/pull/294))
+
 ## [0.2.11](https://github.com/KarpelesLab/cverif/compare/v0.2.10...v0.2.11) - 2026-12-31
 
 ### Added
