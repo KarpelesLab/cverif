@@ -891,7 +891,11 @@ fn check_declared_return(p: &mut Program, id: u32, ret: TypeId, loc: Loc) {
     ));
 }
 
-pub fn parse_unit(prog: &mut Program, externs: &mut Externs, toks: Vec<Token>) -> Result<(), CError> {
+pub fn parse_unit(prog: &mut Program, externs: &mut Externs, mut toks: Vec<Token>) -> Result<(), CError> {
+    // Preprocessing supplies the end marker, but lex::tokenize alone
+    // does not. Lookahead repeats the last token, so a final semicolon
+    // without that marker would be read as empty declarations forever.
+    super::lex::end_unit(&mut toks);
     parse_unit_filling(prog, externs, toks, None)
 }
 
@@ -9396,6 +9400,17 @@ mod tests {
         prog.files.push("unit.c".into());
         parse_unit(&mut prog, &mut Externs::default(), toks).unwrap();
         prog
+    }
+
+    #[test]
+    fn token_level_entry_accepts_units_without_an_end_marker() {
+        for text in ["", "unsigned n;"] {
+            let toks = super::super::lex::tokenize(text, 0).unwrap();
+            let mut prog = Program::new();
+            prog.files.push("unit.c".into());
+            parse_unit(&mut prog, &mut Externs::default(), toks).unwrap();
+            assert_eq!(prog.globals.len(), usize::from(!text.is_empty()));
+        }
     }
 
     /// A program that no front end filled says of no symbol that it is not weak: nothing

@@ -747,6 +747,23 @@ pub fn tokenize(src: &str, file: u16) -> Res<Vec<Token>> {
     Ok(out)
 }
 
+/// Terminate a translation unit for the parser, including an empty one.
+pub(super) fn end_unit(out: &mut Vec<Token>) {
+    if out.last().is_some_and(|t| matches!(t.tok, Tok::Eof)) {
+        return;
+    }
+    let loc = out.last().map(|t| t.loc).unwrap_or_default();
+    out.push(Token {
+        tok: Tok::Eof,
+        loc,
+        bol: true,
+        space: false,
+        hide: None,
+        literal: None,
+        dep: 0,
+    });
+}
+
 #[derive(Clone)]
 struct Macro {
     func: bool,
@@ -1943,16 +1960,7 @@ impl Preprocessor {
             out.extend(body);
         }
         self.single_constants(&mut out);
-        let loc = out.last().map(|t| t.loc).unwrap_or_default();
-        out.push(Token {
-            tok: Tok::Eof,
-            loc,
-            bol: true,
-            space: false,
-            hide: None,
-            literal: None,
-            dep: 0,
-        });
+        end_unit(&mut out);
         Ok(out)
     }
 
@@ -1963,16 +1971,7 @@ impl Preprocessor {
         let toks = self.load_text(name.to_path_buf(), src)?;
         let mut out = self.run(toks.into(), true, Some(name.to_path_buf()))?;
         self.single_constants(&mut out);
-        let loc = out.last().map(|t| t.loc).unwrap_or_default();
-        out.push(Token {
-            tok: Tok::Eof,
-            loc,
-            bol: true,
-            space: false,
-            hide: None,
-            literal: None,
-            dep: 0,
-        });
+        end_unit(&mut out);
         Ok(out)
     }
 
