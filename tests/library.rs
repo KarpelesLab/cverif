@@ -499,6 +499,101 @@ fn bit_routines_are_proved_against_their_builtins() {
     }
 }
 
+/// A Thumb caller at 0x1000, with the byte loop from mini.c at 0x1020.
+/// The optional call to touch at 0x1030 has no source contract.
+fn after_large_fill(source: &str, caller: &[u16]) -> Status {
+    let mut code = caller.to_vec();
+    assert!(code.len() <= 16);
+    code.resize(16, 0xbf00);
+    code.extend([0x4402, 0x4603, 0x4293, 0xd100, 0x4770, 0xf803, 0x1b01, 0xe7f9]); // memset
+    code.extend([0x2201, 0xf880, 0x2400, 0x4770]); // touch sets byte 1024 to 1
+    let bytes: Vec<_> = code.into_iter().flat_map(u16::to_le_bytes).collect();
+    let names = "1000 20 T init\n1020 10 T memset\n1030 8 T touch\n";
+    let mut image = cverif::image::Image::from_raw(&bytes, 0x1000, names).unwrap();
+    image.profile = cverif::thumb::arch::Profile::from_cpu("cortex-m4").unwrap();
+    let mut opts = cverif::c::Options::for_image(&image);
+    opts.hosted = Some(true);
+    let src = format!("void *memset(void *, int, unsigned); {source}");
+    let p = cverif::c::parse_text("init.c", &src, &opts).unwrap();
+    let r = verify(&p, &image, &Options::default());
+    assert_eq!(func(&r, "memset").status, Status::Proved, "{}", describe(&r));
+    func(&r, "init").status.clone()
+}
+
+/// GCC -Os drops seq = 0 after clearing the entire 1028-byte object (#295).
+#[test]
+fn large_fill_covers_a_redundant_store() {
+    let src = "
+        typedef unsigned char byte;
+        typedef struct {
+            byte data[1005], *buf_ptr;
+            unsigned len;
+            byte seq, cmd;
+            unsigned cid;
+            byte initialized;
+        } State;
+        void init(State *s, byte cmd) {
+            memset(s, 0, sizeof(State));
+            s->seq = 0;
+            s->cmd = cmd;
+            s->initialized = 1;
+        }";
+    let mut code = [
+        0xb510, 0xf240, 0x4204, 0x460c, 0x2100, 0xf000, 0xf809, // save cmd; memset(s, 0, 1028)
+        0x2201, 0xf880, 0x43f9, 0xf880, 0x2400, 0xbd10, // store cmd and initialized
+    ];
+    assert_eq!(after_large_fill(src, &code), Status::Proved);
+    for changed in [src.replace("seq = 0", "seq = 1"), src.replace("s, 0,", "s, 1,")] {
+        let status = after_large_fill(&changed, &code);
+        assert!(matches!(status, Status::Mismatch(_)), "{status:?}");
+    }
+    code[7] = 0x2200; // The actual store of initialized must still agree.
+    let status = after_large_fill(src, &code);
+    assert!(matches!(status, Status::Mismatch(_)), "{status:?}");
+}
+
+#[test]
+fn large_fill_is_applied_per_byte_below_later_stores() {
+    let src = "void init(unsigned *p) { memset(p, 0x5a, 1026); p[256] = 0x11115a5a; }";
+    let code = [
+        0xb510, 0xf240, 0x4202, 0x215a, 0xf000, 0xf80a, // memset(p, 0x5a, 1026)
+        0xf241, 0x1211, 0xf8a0, 0x2402, 0xbd10, // store halfword 0x1111 at byte 1026
+    ];
+    assert_eq!(after_large_fill(src, &code), Status::Proved);
+    for wrong in ["11115a5b", "11105a5a"] {
+        let status = after_large_fill(&src.replace("11115a5a", wrong), &code);
+        assert!(matches!(status, Status::Mismatch(_)), "{status:?}");
+    }
+    // The fill alone cannot account for the upper two bytes.
+    let omitted = [&code[..6], &[0xbd10]].concat();
+    let status = after_large_fill(&src.replace("11115a5a", "5a5a5a5a"), &omitted);
+    assert!(matches!(status, Status::Mismatch(_)), "{status:?}");
+}
+
+#[test]
+fn large_fill_expires_when_another_call_changes_memory() {
+    let first = [0xb510, 0xf240, 0x4204, 0x2100, 0xf000, 0xf80a]; // memset(p, 0, 1028)
+    let src = "void init(unsigned *p) {
+        memset(p, 0, 1028); p[0] = 0;
+        memset(p, 0x5a, 1028); p[256] = 0x5a5a5a5a;
+    }";
+    let twice = [&first[..], &[0xf240, 0x4204, 0x215a, 0xf000, 0xf805, 0xbd10]].concat();
+    assert_eq!(after_large_fill(src, &twice), Status::Proved);
+    // Check the first fill at the next call and the second at return.
+    for wrong in [src.replace("p[0] = 0", "p[0] = 0x5a"), src.replace("0x5a5a5a5a", "0")] {
+        let status = after_large_fill(&wrong, &twice);
+        assert!(matches!(status, Status::Mismatch(_)), "{status:?}");
+    }
+
+    let src = "void touch(void *); void init(unsigned *p) { memset(p, 0, 1028); touch(p); p[256] = 0; }";
+    let unknown = [&first[..], &[0xf000, 0xf810, 0xbd10]].concat(); // call touch and return
+    let status = after_large_fill(src, &unknown);
+    assert!(
+        matches!(&status, Status::Mismatch(why) if why.contains("memory at return")),
+        "{status:?}"
+    );
+}
+
 /// A Thumb caller of a signed divmod routine returns its r1 (the remainder).
 /// Keep the code independent of the installed compiler and its runtime.
 fn raw_divmod(name: &str, helper: &[u16], source: &str) -> Report {

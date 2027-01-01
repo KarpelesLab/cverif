@@ -4011,6 +4011,26 @@ fn float_member_at(prog: &Program, t: crate::c::ast::TypeId, off: u32) -> bool {
     }
 }
 
+/// The snapshot under either write log at a comparison. The machine
+/// records the source's fill only after matching the call and its
+/// arguments. While both sides still name that snapshot, use its byte
+/// inside the range as ordinary loads do (`Ctx::filled`, #295). Later
+/// stores take precedence, including ones covering just part of a word.
+fn comparison_init(
+    m: &Machine,
+    epoch: u32,
+    mut init: impl FnMut(&mut Ctx, T, u8) -> T,
+) -> impl FnMut(&mut Ctx, T, u8) -> T {
+    let fill = m.mem.fill.filter(|f| f.0 == epoch && f.0 == m.mem.epoch);
+    move |ctx, addr, size| {
+        let raw = init(ctx, addr, size);
+        match fill {
+            Some(f) => ctx.filled(f, addr, size, raw),
+            None => raw,
+        }
+    }
+}
+
 /// Prove that world memory is the same on both sides for every location either side wrote.
 ///
 /// `exposed` lists the source's local objects that pointers of unknown origin may point into:
@@ -4177,6 +4197,8 @@ fn compare_world_besides(
     // (Reads at constant addresses settled without a look at every entry: a block filled at
     // a fixed address leaves thousands, see `sym::LogIndex`.)
     let (c_idx, m_idx) = (LogIndex::new(&ctx.tm, c_log), LogIndex::new(&ctx.tm, &m.mem.world));
+    let mut c_init = comparison_init(m, c_epoch, |ctx, a, s| job.env.initial(ctx, a, s, c_epoch));
+    let mut b_init = comparison_init(m, c_epoch, image_init(job.image, m.mem.epoch, None));
     for (addr, size) in entries {
         // A read through a long log of possibly overlapping stores
         // can itself build thousands of terms between instructions.
@@ -4219,11 +4241,8 @@ fn compare_world_besides(
         // land here: see `Ctx::alias_split`.)
         ctx.alias_split_indexed(c_log, &c_idx, addr, size)?;
         ctx.alias_split_indexed(&m.mem.world, &m_idx, addr, size)?;
-        let env = job.env;
-        let mut c_init = move |ctx: &mut Ctx, a: T, s: u8| env.initial(ctx, a, s, c_epoch);
         let cv = ctx.read_world_indexed(c_log, &c_idx, addr, size, &mut c_init)?;
         ctx.check_deadline()?;
-        let mut b_init = image_init(job.image, m.mem.epoch, None);
         let bv = ctx.read_world_indexed(&m.mem.world, &m_idx, addr, size, &mut b_init)?;
         ctx.check_deadline()?;
         if size == 4 && cv != bv && same_literal(ctx, job, cv, bv) {
@@ -4320,16 +4339,15 @@ fn hang_world(ctx: &mut Ctx, job: &Job, ev: &Event, m: &Machine) -> R<()> {
         .collect();
     let c_idx = LogIndex::new(&ctx.tm, &ev.writes);
     let m_idx = LogIndex::new(&ctx.tm, &m.mem.world);
+    let mut c_init = comparison_init(m, ev.epoch, |ctx, a, s| job.env.initial(ctx, a, s, ev.epoch));
+    let mut b_init = comparison_init(m, ev.epoch, image_init(job.image, m.mem.epoch, None));
     for (addr, size, source) in entries {
         ctx.check_deadline()?;
         if !seen.insert((addr, size)) || ctx.region(addr).is_some() {
             continue;
         }
-        let (env, epoch) = (job.env, ev.epoch);
-        let mut c_init = move |ctx: &mut Ctx, a: T, s: u8| env.initial(ctx, a, s, epoch);
         let cv = ctx.read_world_indexed(&ev.writes, &c_idx, addr, size, &mut c_init)?;
         ctx.check_deadline()?;
-        let mut b_init = image_init(job.image, m.mem.epoch, None);
         let bv = ctx.read_world_indexed(&m.mem.world, &m_idx, addr, size, &mut b_init)?;
         ctx.check_deadline()?;
         if cv == bv || (size == 4 && same_literal(ctx, job, cv, bv)) {
@@ -4339,7 +4357,6 @@ fn hang_world(ctx: &mut Ctx, job: &Job, ev: &Event, m: &Machine) -> R<()> {
             continue; // possibly a local object
         }
         // The binary stores nothing here: the source's store was dropped.
-        let mut b_init = image_init(job.image, m.mem.epoch, None);
         let before = ctx.read_world(&[], addr, size, &mut b_init);
         if source && before == bv {
             let same = ctx.tm.eq(cv, bv);
