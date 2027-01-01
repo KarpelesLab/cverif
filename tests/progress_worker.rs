@@ -314,6 +314,42 @@ fn progress_times_include_a_pause() {
     assert!(times[1] - times[0] >= 30, "{times:?}");
 }
 
+/// With --timeout the initial queue also verifies linked runtime routines.
+/// Their reference environments and the one built for -v must not restart
+/// the phase clock (#267). With one worker the next routine used to take
+/// the entire wait as its "environment: start" time.
+#[test]
+fn phase_timings_include_early_runtime_checks() {
+    let dir = dir("runtime");
+    // adds r0, #1; bx lr, then two copies of abs from corpus/lib/abs.S.
+    let code = [
+        0x3001u16, 0x4770, 0x2800, 0xbfb8, 0x4240, 0x4770, 0x2800, 0xbfb8, 0x4240, 0x4770,
+    ];
+    let bytes: Vec<_> = code.into_iter().flat_map(u16::to_le_bytes).collect();
+    std::fs::write(dir.join("app.bin"), bytes).unwrap();
+    std::fs::write(dir.join("app.nm"), "10000 4 T inc\n10004 8 T abs\n1000c 8 T labs\n").unwrap();
+    std::fs::write(dir.join("app.c"), "unsigned inc(unsigned x) { return x + 1; }\n").unwrap();
+    for jobs in ["1", "3"] {
+        let (out, _) = run(
+            cverif()
+                .current_dir(&dir)
+                .args(["--cpu", "cortex-m3", "--base", "0x10000", "--symbols", "app.nm"])
+                .args(["-j", jobs, "--timeout", "60", "-v", "app.bin", "app.c"])
+                .env("CVERIF_TIMING", "1")
+                .env("CVERIF_TEST_ADMIT_WAIT", "abs:80")
+                .env("CVERIF_TEST_ADMIT_WAITS", "1"),
+            &dir.join(format!("{jobs}.log")),
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(err.matches(" s  environment: start ").count(), 1, "{err}");
+        assert!(err.contains(" s  environment: constants "), "{err}");
+        assert!(err.contains(" s  report: details, lcov, drcov "), "{err}");
+        let queue = err.lines().find(|l| l.contains(" s  verify functions ")).unwrap();
+        let seconds: f64 = queue.split_whitespace().nth(1).unwrap().parse().unwrap();
+        assert!(seconds >= 0.080, "{err}");
+    }
+}
+
 /// The use the field is for: the thread the run time reports a failure on is the worker
 /// that the `start` line of the function it was verifying names.  (A panic, which the run
 /// survives; a stack overflow is reported under the same name and ends the process, leaving
@@ -627,17 +663,24 @@ fn own_memcpy(dir: &Path) -> Command {
 #[test]
 fn the_library_contracts_are_checked_without_a_thread_of_their_own() {
     let dir = dir("library-thread");
-    let with = own_memcpy(&dir).args(["-j", "2"]).output().expect("run cverif");
+    let with = own_memcpy(&dir)
+        .args(["-j", "2"])
+        .env("CVERIF_TIMING", "1")
+        .output()
+        .expect("run cverif");
     let err = String::from_utf8_lossy(&with.stderr);
     assert_eq!(with.status.code(), Some(0), "{err}");
+    assert_eq!(err.matches(" s  environment: start ").count(), 1, "{err}");
     assert_eq!(verdicts(&with), ["PROVED memcpy", "PROVED copy4"], "{err}");
     let without = own_memcpy(&dir)
         .args(["-j", "2"])
         .env("CVERIF_TEST_NO_LIBRARY_THREAD", "1")
+        .env("CVERIF_TIMING", "1")
         .output()
         .expect("run cverif");
     let err = String::from_utf8_lossy(&without.stderr);
     assert_eq!(without.status.code(), Some(0), "{err}");
+    assert_eq!(err.matches(" s  environment: start ").count(), 1, "{err}");
     assert!(!err.contains("panicked") && !err.contains("internal error"), "{err}");
     assert_eq!(verdicts(&without), verdicts(&with), "{err}");
     // (All that the report says but the times: what each result rests on too.)

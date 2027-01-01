@@ -170,9 +170,13 @@ For example, these lines show a 35 ms interval between events.
 {"event":"done","name":"read","address":4096,"status":"proved","detail":"","work":842,"ms":32,"cached":false,"held":0,"elapsed_ms":155,"worker":"cverif-worker-1"}
 ```
 
-The `ms` field on `done` still reports the function's own measured time.
-Use differences in `elapsed_ms` to measure intervals between events. A gap
-in the log can include work in progress as well as waiting.
+To see how long a worker held a job, pair its `start` and `done` by
+`worker` and subtract their `elapsed_ms` values. Include checks with
+`"phase":"ct"` when tracking workers. In the example, the job occupied
+the worker for 35 ms. The function's own measured time (`ms`) was 32 ms.
+It can exclude time waiting for memory. Lines without a worker can repeat
+the time of an earlier check. Summing `ms` can therefore misstate how
+long workers were busy.
 
 Every result of the report has its two lines before that `end`, under the name and the
 address the report gives it: a function, each further copy of a function that the image
@@ -181,6 +185,13 @@ are as many as the results, or more where something is verified once more (below
 routines of the run-time library are the exception (the results with `"library"` in the
 JSON report): their contracts are checked apart from the functions, some of them after
 `end`, and the log has no lines for them.
+
+Set `CVERIF_TIMING=1` to see elapsed time by phase on standard error.
+The initial queue (`verify functions` or `verify marked functions`)
+includes any runtime checks scheduled early. These can delay the first
+progress event or the first round even when every logged job has finished.
+The later `library routines` phase collects the results the callers need
+and runs any remaining checks.
 
 A result that no worker verified as a function has its two lines like the others, once.
 With `--timeout` and constant-time marks, a function checked only as a callee given

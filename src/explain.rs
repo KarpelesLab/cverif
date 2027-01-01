@@ -409,7 +409,7 @@ impl Names {
         }
         // String literals have no symbol: name the bytes the source's literals were found at.
         if let Some(p) = prog {
-            let env = crate::c::exec::CEnv::new(p, image);
+            let env = crate::c::exec::CEnv::nested(p, image);
             for (bytes, addr) in p.strings.iter().zip(&env.str_addr) {
                 if let Some(a) = *addr
                     && n.find(a).is_none()

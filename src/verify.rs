@@ -20286,7 +20286,7 @@ fn library_routine(
     };
     let check = |lib: &Program, fid: usize| {
         let read = |lib: &Program| {
-            let mut lenv = CEnv::new(lib, image);
+            let mut lenv = CEnv::nested(lib, image);
             lenv.aliasing = aliasing;
             lenv.follow_code = true;
             // (`fabs`, `fmax`, `fmin`: the text is C11's function, and the code decides
@@ -21169,7 +21169,7 @@ fn library_contract_as(
             }],
             ..Default::default()
         };
-        let mut renv = CEnv::new(prog, &reference);
+        let mut renv = CEnv::nested(prog, &reference);
         renv.aliasing = aliasing;
         // For which arguments.  In a program known to be hosted, those the library's function
         // is defined for (no null pointer: `CExec::library_arguments`), which are all a call

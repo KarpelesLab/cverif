@@ -3278,9 +3278,20 @@ impl<'a> CEnv<'a> {
     }
 
     pub fn new(prog: &'a Program, image: &Image) -> CEnv<'a> {
-        crate::timing::mark("environment: start");
+        Self::build(prog, image, crate::timing::mark)
+    }
+
+    /// A library check or report builds its own environment. Keep this
+    /// time in the enclosing phase, since even a mark on a worker thread
+    /// would restart the phase timer for the whole run (#267).
+    pub(crate) fn nested(prog: &'a Program, image: &Image) -> CEnv<'a> {
+        Self::build(prog, image, |_| {})
+    }
+
+    fn build(prog: &'a Program, image: &Image, mark: fn(&str)) -> CEnv<'a> {
+        mark("environment: start");
         let binding = bind_symbols(prog, image);
-        crate::timing::mark("environment: bind symbols");
+        mark("environment: bind symbols");
         let mut func_addr = Vec::new();
         let mut addr_to_func = HashMap::new();
         let mut ext_funcs = HashMap::new();
@@ -3322,7 +3333,7 @@ impl<'a> CEnv<'a> {
                 }
             }
         }
-        crate::timing::mark("environment: functions");
+        mark("environment: functions");
         let global_addr = binding.globals;
         // Where each string literal lives.  A literal an initialised object points to is where
         // the binary's copy of that object points, provided the source's bytes are there.  Any
@@ -3503,7 +3514,7 @@ impl<'a> CEnv<'a> {
         }
         // Release the placement indices before analysing globals and calls.
         drop((search, formed, alike, users, owners, placed, spans, named_objects));
-        crate::timing::mark("environment: string literals");
+        mark("environment: string literals");
         let mut global_addr = global_addr;
         // An object whose symbol is smaller than the source's object is stored in a
         // representation of the compiler's own (LLVM shrinks a static that only ever holds its
@@ -3869,7 +3880,7 @@ impl<'a> CEnv<'a> {
             .map(|s| (s.addr, s.addr + s.data.len() as u32))
             .collect();
         env.merge_rom_ranges();
-        crate::timing::mark("environment: constants");
+        mark("environment: constants");
         env
     }
 
