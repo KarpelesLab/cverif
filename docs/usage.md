@@ -963,10 +963,13 @@ which holds every other function. The same `-j` workers make the
 checks and verify the functions of the second queue, so never more than `-j`
 functions are verified at once (`-j` is also what bounds the memory of a run),
 and the memory a worker's function frees serves its next one, whichever queue
-that is from. So that the checks of a round need not wait for functions already
-started, the second queue has at most half of the workers until the checks are
-over, and the checks have the others. With `-j 1` no other function starts
-before the checks are over.
+that is from. Until the checks finish, the second queue can use at most half
+the workers that actually started. Before starting another function, the pool
+also leaves room under the current memory budget for pending checks, or for
+one check between rounds. A worker waiting for memory chooses its job once
+memory is available, so a newly queued check takes priority. Jobs already in
+progress keep running if the budget shrinks. With just one worker or memory
+slot, no other function starts before the checks are over.
 
 This first part gets at most half of the time left when it starts. Each check
 of a callee gets at most an eighth of what is left of that half. A check that

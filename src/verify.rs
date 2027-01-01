@@ -179,7 +179,6 @@ pub struct Options {
 /// So that a round of checks need not wait for the functions already started, those take at
 /// most half of the workers while the first part runs, and the checks have the others.
 pub(crate) struct Spare {
-    threads: usize,
     /// The process-wide cap on functions in progress (see `Permit`), for the checks.
     cap: usize,
     state: std::sync::Mutex<SpareState>,
@@ -188,13 +187,13 @@ pub(crate) struct Spare {
 
 impl std::fmt::Debug for Spare {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Spare")
-            .field("threads", &self.threads)
-            .finish_non_exhaustive()
+        f.debug_struct("Spare").field("cap", &self.cap).finish_non_exhaustive()
     }
 }
 
 struct SpareState {
+    /// Workers actually started, set before the first job can be taken.
+    threads: usize,
     /// The first part is not over.
     first: bool,
     /// The round of checks the first part is waiting for.
@@ -211,6 +210,27 @@ struct SpareState {
     /// What a worker's job panicked with (the first one): raised again where the pool is
     /// used, as the panic of a thread is where it is joined.
     panic: Option<Box<dyn std::any::Any + Send>>,
+}
+
+impl SpareState {
+    /// While the first part runs, leave half the workers to the checks.
+    /// A memory slot can be scarcer than a worker. Leave room for pending
+    /// checks and at least one slot between rounds for the next one.
+    fn room(&self, slots: usize) -> usize {
+        if self.first {
+            (self.threads / 2).min(self.threads.min(slots).saturating_sub(self.pending.max(1)))
+        } else {
+            self.threads
+        }
+    }
+
+    fn has_check(&self) -> bool {
+        self.round.is_some_and(|r| r.next < r.count)
+    }
+
+    fn has_other(&self, slots: usize) -> bool {
+        self.others > 0 && self.running < self.room(slots)
+    }
 }
 
 /// The checks of one round.
@@ -242,9 +262,9 @@ impl Spare {
     fn new(threads: usize, others: usize) -> Spare {
         let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
         Spare {
-            threads,
             cap: threads.max(cpus),
             state: std::sync::Mutex::new(SpareState {
+                threads,
                 first: true,
                 round: None,
                 pending: 0,
@@ -334,22 +354,37 @@ impl Spare {
         self.changed.notify_all();
     }
 
-    /// How many of the other functions may be in progress: while the first part runs, what
-    /// its checks leave, and half of the workers at most, for the checks of its next round.
-    fn room(&self, s: &SpareState) -> usize {
-        if s.first {
-            (self.threads / 2).min(self.threads.saturating_sub(s.pending))
-        } else {
-            self.threads
-        }
+    /// An early worker must not take a job assuming the whole pool will start.
+    fn start<H>(&self, start: impl FnOnce() -> Vec<H>) -> Vec<H> {
+        let mut s = self.state();
+        let workers = start();
+        s.threads = workers.len();
+        workers
     }
 
-    /// What the worker that calls this does next, once there is something for it: a check
-    /// of the first part if one waits, else another function if it may start.  None when
-    /// the first part is over and no other function is left: the worker ends.
-    fn next(&self) -> Option<Work> {
-        let mut s = self.state();
+    /// Wait for work without holding a permit, and for a permit without
+    /// holding the pool lock. Choose only then: a round may have arrived
+    /// while this worker waited for memory (#267).
+    fn next<P>(&self, acquire: impl Fn() -> P) -> Option<(Work, P)> {
         loop {
+            let mut s = self.state();
+            while !s.has_check() && !s.has_other(crate::mem::parallel_capacity()) {
+                if !s.first && s.others == 0 {
+                    return None;
+                }
+                s = if s.has_other(usize::MAX) {
+                    // As in Permit::reserve, memory can return without a job ending.
+                    self.changed
+                        .wait_timeout(s, Duration::from_millis(100))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0
+                } else {
+                    self.wait(s)
+                };
+            }
+            drop(s);
+            let permit = acquire();
+            let mut s = self.state();
             if let Some(r) = &mut s.round
                 && r.next < r.count
             {
@@ -359,23 +394,18 @@ impl Spare {
                 };
                 r.next += 1;
                 s.checks += 1;
-                return Some(Work::Check(job));
+                return Some((Work::Check(job), permit));
             }
-            if s.others > 0 && s.running < self.room(&s) {
+            if s.has_other(crate::mem::parallel_capacity()) {
                 s.others -= 1;
                 s.running += 1;
-                return Some(Work::Other(s.total - s.others - 1));
+                return Some((Work::Other(s.total - s.others - 1), permit));
             }
-            if !s.first && s.others == 0 {
-                return None;
-            }
-            s = self.wait(s);
         }
     }
 
     /// Make a check taken with `next`.
-    fn check(&self, job: CheckJob) {
-        let permit = Permit::acquire(self.cap);
+    fn check(&self, job: CheckJob, permit: Permit) {
         let in_job = start_job();
         let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.work)(job.index)));
         drop(in_job);
@@ -403,11 +433,10 @@ impl Spare {
 
     /// The loop of a worker: `other(i)` verifies the other function of position `i`.
     fn serve(&self, other: impl Fn(usize)) {
-        while let Some(work) = self.next() {
+        while let Some((work, permit)) = self.next(|| Permit::acquire(self.cap)) {
             match work {
-                Work::Check(job) => self.check(job),
+                Work::Check(job) => self.check(job, permit),
                 Work::Other(i) => {
-                    let _permit = Permit::acquire(self.cap);
                     let _job = start_job();
                     let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| other(i)));
                     self.put(done.err());
@@ -23463,8 +23492,11 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         // below: see `resume`.)
         let mut made = ct_hooks::Made::default();
         let (rest_set, resume) = std::thread::scope(|s| {
-            let workers = workers.start(jobs, |k| {
-                verification_thread(format!("{WORKER}{}", k + 1), WORKER_STACK).spawn_scoped(s, || spare.serve(other))
+            let workers = spare.start(|| {
+                workers.start(jobs, |k| {
+                    verification_thread(format!("{WORKER}{}", k + 1), WORKER_STACK)
+                        .spawn_scoped(s, || spare.serve(other))
+                })
             });
             // (The other functions get every worker when the first part ends, however it
             // ends.)
@@ -25646,11 +25678,11 @@ mod tests {
             let mut n = 0;
             loop {
                 let s = spare.state();
-                if s.others == 0 || s.running >= spare.room(&s) {
+                if !s.has_other(usize::MAX) {
                     break;
                 }
                 drop(s);
-                assert!(matches!(spare.next(), Some(Work::Other(_))));
+                assert!(matches!(spare.next(|| ()), Some((Work::Other(_), ()))));
                 n += 1;
             }
             for _ in 0..n {
@@ -25682,6 +25714,50 @@ mod tests {
         assert_eq!(taken(&one), 0);
         one.release();
         assert_eq!(taken(&one), 1);
+    }
+
+    #[test]
+    fn the_second_queue_leaves_room_for_checks_after_worker_and_memory_limits() {
+        let spare = super::Spare::new(64, 100);
+        spare.start(|| vec![(); 3]);
+        assert_eq!(spare.state().room(usize::MAX), 1);
+        spare.start(|| vec![()]);
+        assert_eq!(spare.state().room(usize::MAX), 0);
+        spare.release();
+        assert_eq!(spare.state().room(usize::MAX), 1);
+
+        let spare = super::Spare::new(64, 100);
+        let mut s = spare.state();
+        assert_eq!(s.room(1), 0);
+        assert_eq!(s.room(7), 6);
+        s.pending = 4;
+        assert_eq!(s.room(7), 3);
+        assert_eq!(s.room(3), 0);
+        s.first = false;
+        // After release only the process-wide permit limits jobs for memory.
+        assert_eq!(s.room(3), 64);
+    }
+
+    #[test]
+    fn a_round_arriving_during_a_memory_wait_gets_the_next_permit() {
+        use super::{Round, Spare, Work};
+        let spare = Spare::new(8, 20);
+        let (work, ()) = spare
+            .next(|| {
+                // This worker woke for an ordinary function. A round then
+                // became ready before the worker could get a permit.
+                let mut s = spare.state();
+                assert_eq!(s.others, 20);
+                s.round = Some(Round {
+                    work: &|_| (),
+                    next: 0,
+                    count: 1,
+                });
+                s.pending = 1;
+            })
+            .unwrap();
+        assert!(matches!(work, Work::Check(job) if job.index == 0));
+        assert_eq!(spare.state().others, 20);
     }
 
     #[test]
