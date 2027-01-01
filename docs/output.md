@@ -152,11 +152,27 @@ Three optional files describe exactly what the proofs cover:
 
 ### Progress log
 
-`--progress <file>` (`-`: the standard error) writes one line of JSON per event, at
-once, as the run goes: `{"event":"start","name":...,"address":...}` when the
-verification of a function starts, `{"event":"done","name":...,"address":...,"status":...,
-"detail":...,"work":...,"ms":...,"cached":...}` when it ends, and `{"event":"end"}` once
-every function is done.
+Use `--progress <file>` to write one JSON object per line as events happen.
+Use `--progress -` for standard error. A function gets a `start` line when
+verification starts and a `done` line when it ends. The log ends each
+verification pass with exactly `{"event":"end"}`.
+
+Every `start`, `done` and `round` line includes `elapsed_ms`, the number of
+whole milliseconds since the run started, before loading the image. All
+workers and placements share one monotonic clock. The log samples it just
+before writing each line, so values can repeat and never decrease within
+a run. The clock continues across `end` markers.
+
+For example, these lines show a 35 ms interval between events.
+
+```jsonl
+{"event":"start","name":"read","address":4096,"elapsed_ms":120,"worker":"cverif-worker-1"}
+{"event":"done","name":"read","address":4096,"status":"proved","detail":"","work":842,"ms":32,"cached":false,"held":0,"elapsed_ms":155,"worker":"cverif-worker-1"}
+```
+
+The `ms` field on `done` still reports the function's own measured time.
+Use differences in `elapsed_ms` to measure intervals between events. A gap
+in the log can include work in progress as well as waiting.
 
 Every result of the report has its two lines before that `end`, under the name and the
 address the report gives it: a function, each further copy of a function that the image
@@ -207,9 +223,10 @@ checked for the secrets its callers give it, in rounds: see
 `"phase":"ct"`. They are beside the lines of the results and count for none of what is
 said above: a reader that wants the results passes over every line that has a `phase`.
 
-- `{"event":"round","phase":"ct","round":N,"checks":K,"expected_ms":M}` as round `N`
-  starts. It has `K` checks to make. For each function or copy in the round, cverif
-  looks up its previous verification or check time. `M` is the largest of those times
+- `{"event":"round","phase":"ct","round":N,"checks":K,"expected_ms":M,"elapsed_ms":T}`
+  when round `N` starts at `T` milliseconds. It has `K` checks to make. For each
+  function or copy in the round, cverif looks up its previous verification or
+  check time. `M` is the largest of those times
   in milliseconds, or zero if none is available. Reusing a result can shorten the
   round, and waiting for workers can make it longer. Rounds are numbered from 1.
   Numbering starts over when the checks restart (see
@@ -231,8 +248,8 @@ said above: a reader that wants the results passes over every line that has a `p
   short of memory or a check of the round needs its place; its `done` line says
   `"status":"dropped"`: it has no result, and nothing of it is in the report.
 
-Two more fields say where the memory of a run goes; they come before `worker`, which
-stays the last field of a line, and a reader that does not know them can pass over them:
+Two optional fields describe memory usage. They precede `elapsed_ms`, which is
+the last field unless a `worker` follows it.
 
 - `"held":N` on the `done` line of a function that a worker verified: the most bytes its
   verification held at once, in every way it was tried (what its thread allocated less

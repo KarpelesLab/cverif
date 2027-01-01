@@ -6,6 +6,14 @@ use std::time::{Duration, Instant};
 
 static LAST: Mutex<Option<Instant>> = Mutex::new(None);
 
+/// A common origin for every progress log in this process. The CLI
+/// makes its first timing mark before loading the image, even when
+/// timing reports are off. Reopening the log keeps the same origin.
+pub(crate) fn run_start() -> Instant {
+    static START: OnceLock<Instant> = OnceLock::new();
+    *START.get_or_init(Instant::now)
+}
+
 fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("CVERIF_TIMING").is_some())
@@ -13,6 +21,7 @@ fn enabled() -> bool {
 
 /// The time since the previous mark (or since the first call) is attributed to `phase`.
 pub fn mark(phase: &str) {
+    run_start();
     if !enabled() {
         return;
     }

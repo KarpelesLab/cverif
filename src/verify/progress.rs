@@ -10,6 +10,10 @@
 //! an internal function verified again as its callers call it) may still change it in the
 //! final report.
 //!
+//! Every `start`, `done` and `round` records `elapsed_ms` on one monotonic
+//! clock across workers and placements (#267). The `end` marker stays
+//! exactly the same so that readers can still split placements on it.
+//!
 //! A function's lines name the worker thread that verifies it (`"worker"`), which is the
 //! name a failure of that thread is reported under: a run that a stack overflow ends says
 //! which thread overflowed, and the function that thread was at is the one whose start line
@@ -79,14 +83,33 @@ impl Progress {
         self.0.is_some()
     }
 
+    /// Finish the event under the log lock. Sampling the clock here
+    /// keeps timestamps in file order even when several workers finish
+    /// at once. Prepare the other fields before taking the lock.
+    fn event(&self, mut text: String, worker: Option<&str>, done: Option<(&str, u32)>) {
+        use std::fmt::Write as _;
+        let worker = by(worker);
+        // Leave room for the field, up to 23 digits of milliseconds,
+        // and the closing brace and newline before taking the lock.
+        text.reserve(40 + worker.len());
+        self.line(
+            || {
+                let elapsed_ms = crate::timing::run_start().elapsed().as_millis();
+                writeln!(text, ",\"elapsed_ms\":{elapsed_ms}{worker}}}").unwrap();
+                text
+            },
+            done,
+        );
+    }
+
     /// Write one line, whole, at once (the file is not buffered: the line is in it when this
     /// returns, whatever becomes of the process after that).  With `done`, it is the `done`
     /// line of that function or copy.
-    fn line(&self, text: String, done: Option<(&str, u32)>) {
+    fn line(&self, text: impl FnOnce() -> String, done: Option<(&str, u32)>) {
         if let Some(log) = &self.0 {
             // (A thread that panicked while writing left a line at worst cut short.)
             let mut log = log.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = log.out.write_all(text.as_bytes());
+            let _ = log.out.write_all(text().as_bytes());
             let _ = log.out.flush();
             if let Some((name, addr)) = done {
                 log.done.insert((name.to_string(), addr));
@@ -121,13 +144,12 @@ impl Progress {
             // (What the `done` line says the function held is of this thread from here.)
             crate::mem::most_from_here();
             let text = format!(
-                "{{\"event\":\"start\",\"name\":{},\"address\":{addr}{}{}{}}}\n",
+                "{{\"event\":\"start\",\"name\":{},\"address\":{addr}{}{}",
                 crate::explain::json_str(name),
                 phase(check),
-                memory(),
-                by(worker)
+                memory()
             );
-            self.line(text, None);
+            self.event(text, worker, None);
         }
     }
 
@@ -151,9 +173,9 @@ impl Progress {
         if self.on() {
             let expected_ms = expected_ms();
             let text = format!(
-                "{{\"event\":\"round\",\"phase\":\"ct\",\"round\":{round},\"checks\":{checks},\"expected_ms\":{expected_ms}}}\n"
+                "{{\"event\":\"round\",\"phase\":\"ct\",\"round\":{round},\"checks\":{checks},\"expected_ms\":{expected_ms}"
             );
-            self.line(text, None);
+            self.event(text, None, None);
         }
     }
 
@@ -167,7 +189,7 @@ impl Progress {
                 false => (r.status.label().to_lowercase(), r.status.detail()),
             };
             let text = format!(
-                "{{\"event\":\"done\",\"name\":{},\"address\":{},\"status\":{},\"detail\":{},\"work\":{},\"ms\":{},\"cached\":{}{}{}{}{}}}\n",
+                "{{\"event\":\"done\",\"name\":{},\"address\":{},\"status\":{},\"detail\":{},\"work\":{},\"ms\":{},\"cached\":{}{}{}{}",
                 crate::explain::json_str(&r.name),
                 r.addr,
                 crate::explain::json_str(&status),
@@ -177,10 +199,9 @@ impl Progress {
                 r.cached,
                 phase(check),
                 held(worker),
-                memory(),
-                by(worker)
+                memory()
             );
-            self.line(text, check.is_none().then_some((&r.name, r.addr)));
+            self.event(text, worker, check.is_none().then_some((&r.name, r.addr)));
         }
     }
 
@@ -203,7 +224,7 @@ impl Progress {
     /// Every function was verified; what remains (other readings, contracts) is done on the
     /// results as a whole.
     pub(super) fn end(&self) {
-        self.line("{\"event\":\"end\"}\n".to_string(), None);
+        self.line(|| "{\"event\":\"end\"}\n".to_string(), None);
     }
 }
 
@@ -268,7 +289,7 @@ fn memory() -> String {
 /// The last field of a line about work that `worker` does: its name, for the function a
 /// thread was verifying when it failed to be found from the name the failure is reported
 /// under.  Nothing where no worker does the work (the fields before it are those the lines
-/// always had, and then what a line says of memory: see `held` and `memory`).
+/// always had, then what a line says of memory and elapsed time).
 fn by(worker: Option<&str>) -> String {
     worker.map_or_else(String::new, |w| format!(",\"worker\":{}", crate::explain::json_str(w)))
 }
@@ -291,6 +312,31 @@ mod tests {
 
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
+        }
+    }
+
+    impl Kept {
+        /// Check the timestamps and remove just that variable field
+        /// so that the rest of each line can be compared exactly.
+        fn without_times(&self) -> String {
+            let text = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+            let mut previous = 0;
+            let mut out = String::new();
+            for line in text.lines() {
+                if line == r#"{"event":"end"}"# {
+                    out.push_str(line);
+                } else {
+                    let (head, tail) = line.rsplit_once(",\"elapsed_ms\":").expect("missing timestamp");
+                    let (ms, rest) = tail.split_at(tail.find([',', '}']).unwrap());
+                    let elapsed = ms.parse::<u64>().unwrap();
+                    assert!(elapsed >= previous, "{text}");
+                    previous = elapsed;
+                    out.push_str(head);
+                    out.push_str(rest);
+                }
+                out.push('\n');
+            }
+            out
         }
     }
 
@@ -325,7 +371,7 @@ mod tests {
         log.start("f", 16, None);
         log.done(&report, None);
         log.end();
-        let text = String::from_utf8(kept.0.lock().unwrap().clone()).unwrap();
+        let text = kept.without_times();
         let done =
             r#"{"event":"done","name":"f","address":16,"status":"proved","detail":"","work":0,"ms":0,"cached":false"#;
         let lines = [
@@ -369,7 +415,7 @@ mod tests {
         let dropped = Check { dropped: true, ..ahead };
         log.check_done(&r, dropped, Some("cverif-ahead-1"));
         log.settled(&r);
-        let text = String::from_utf8(kept.0.lock().unwrap().clone()).unwrap();
+        let text = kept.without_times();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(
             lines[0],
@@ -411,7 +457,7 @@ mod tests {
         // (Without a log there is nothing to write, or to remember.)
         Progress(None).settled(&report("f", 16));
         log.end();
-        let text = String::from_utf8(kept.0.lock().unwrap().clone()).unwrap();
+        let text = kept.without_times();
         let done = |name: &str, addr: u32, by: &str| {
             format!(
                 r#"{{"event":"done","name":"{name}","address":{addr},"status":"proved","detail":"","work":0,"ms":0,"cached":false{by}}}"#

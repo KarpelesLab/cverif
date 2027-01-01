@@ -209,11 +209,24 @@ fn run(obj: &Path, leaks: bool, jobs: usize, args: &[&str], hooks: &[(&str, &str
     let written = std::fs::read_to_string(&log).unwrap_or_else(|e| panic!("{}: {e}", log.display()));
     let _ = std::fs::remove_file(&log);
     let mut checks = vec![Vec::new()];
+    let mut previous = 0;
     for line in written.lines().map(Line::parse) {
         if line.is("event", "end") {
             checks.push(Vec::new());
-        } else if line.is("phase", "ct") {
-            checks.last_mut().unwrap().push(line);
+        } else {
+            let elapsed = line
+                .get("elapsed_ms")
+                .and_then(|n| n.parse::<u64>().ok())
+                .expect("elapsed_ms");
+            assert!(
+                elapsed >= previous,
+                "elapsed_ms went backwards from {previous}: {}",
+                line.text
+            );
+            previous = elapsed;
+            if line.is("phase", "ct") {
+                checks.last_mut().unwrap().push(line);
+            }
         }
     }
     assert!(checks.pop().is_some_and(|rest| rest.is_empty()), "no end: {written}");
@@ -266,7 +279,7 @@ fn well_formed(lines: &[Line], jobs: usize) -> BTreeMap<(String, bool), usize> {
             "round" => {
                 assert_eq!(
                     line.keys(),
-                    ["event", "phase", "round", "checks", "expected_ms"],
+                    ["event", "phase", "round", "checks", "expected_ms", "elapsed_ms"],
                     "{}",
                     line.text
                 );
@@ -280,7 +293,7 @@ fn well_formed(lines: &[Line], jobs: usize) -> BTreeMap<(String, bool), usize> {
             "start" => {
                 let mut keys = vec!["event", "name", "address", "phase", "round"];
                 keys.extend(ahead.then_some("ahead"));
-                keys.push("worker");
+                keys.extend(["elapsed_ms", "worker"]);
                 assert_eq!(line.keys(), keys, "{}", line.text);
                 let worker = line.get("worker").unwrap();
                 assert!(
@@ -293,7 +306,7 @@ fn well_formed(lines: &[Line], jobs: usize) -> BTreeMap<(String, bool), usize> {
                 let mut keys = vec!["event", "name", "address", "status", "detail", "work", "ms", "cached"];
                 keys.extend(["phase", "round"]);
                 keys.extend(ahead.then_some("ahead"));
-                keys.extend(["held", "worker"]);
+                keys.extend(["held", "elapsed_ms", "worker"]);
                 assert_eq!(line.keys(), keys, "{}", line.text);
                 let worker = line.get("worker").unwrap();
                 let start = at

@@ -67,6 +67,12 @@ impl Line {
         self.get("event").unwrap_or_else(|| panic!("no event: {}", self.text))
     }
 
+    fn elapsed(&self) -> u64 {
+        self.get("elapsed_ms")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| panic!("missing elapsed_ms: {}", self.text))
+    }
+
     /// What a line is about: the function's name and address.
     fn subject(&self) -> (String, String) {
         let field = |k: &str| self.get(k).unwrap_or_else(|| panic!("no {k}: {}", self.text));
@@ -100,13 +106,24 @@ fn string(text: &str) -> Option<(String, &str)> {
 fn rounds(log: &Path) -> Vec<Vec<Line>> {
     let text = std::fs::read_to_string(log).unwrap_or_else(|e| panic!("{}: {e}", log.display()));
     let mut all = vec![Vec::new()];
-    let of_a_result = |line: &Line| line.get("phase").is_none();
-    for line in text.lines().map(Line::parse).filter(of_a_result) {
+    // Timestamps stay in file order across worker threads, checks and
+    // placements. The end of a placement does not restart the clock.
+    let mut previous = 0;
+    for line in text.lines().map(Line::parse) {
         if line.event() == "end" {
             assert_eq!(line.text, r#"{"event":"end"}"#);
             all.push(Vec::new());
         } else {
-            all.last_mut().unwrap().push(line);
+            let elapsed = line.elapsed();
+            assert!(
+                elapsed >= previous,
+                "elapsed_ms went backwards from {previous}: {}",
+                line.text
+            );
+            previous = elapsed;
+            if line.get("phase").is_none() {
+                all.last_mut().unwrap().push(line);
+            }
         }
     }
     assert_eq!(all.pop().map(|r| r.len()), Some(0), "the log ends with `end`:\n{text}");
@@ -131,6 +148,9 @@ fn workers(round: &[Line], jobs: usize) -> HashMap<(String, String), Option<Stri
             None => (&keys[..], None),
         };
         assert!(matches!(last, None | Some("worker")), "{}", line.text);
+        let own = own
+            .strip_suffix(&["elapsed_ms"])
+            .unwrap_or_else(|| panic!("{}", line.text));
         let subject = line.subject();
         if let Some(w) = line.worker() {
             let number: usize = (w.strip_prefix("cverif-worker-"))
@@ -243,6 +263,26 @@ fn three_functions(dir: &Path) -> Command {
         .args(["--cpu", "cortex-m3", "--base", "0x10000", "--symbols", "three.nm"])
         .args(["three.bin", "three.c"]);
     c
+}
+
+/// A pause in one function advances the shared clock even with
+/// multiple workers writing to the log. No cross compiler is needed.
+#[test]
+fn progress_times_include_a_pause() {
+    let dir = dir("elapsed");
+    let (_, rounds) = run(
+        three_functions(&dir)
+            .args(["-j", "3"])
+            .env("CVERIF_TEST_PAUSE", "inc:40"),
+        &dir.join("elapsed.progress"),
+    );
+    let times: Vec<_> = rounds[0]
+        .iter()
+        .filter(|l| l.get("name") == Some("inc"))
+        .map(Line::elapsed)
+        .collect();
+    assert_eq!(times.len(), 2);
+    assert!(times[1] - times[0] >= 30, "{times:?}");
 }
 
 /// The use the field is for: the thread the run time reports a failure on is the worker

@@ -76,9 +76,8 @@ OPTIONS:
     --lcov <FILE>          Write source coverage as an LCOV tracefile
     --drcov <FILE>         Write binary coverage in drcov format (for disassembler plugins)
     --json <FILE>          Write the full report, with coverage ranges, as JSON
-    --progress <FILE>      Write a line of JSON to FILE as each function's verification starts
-                           and as it ends (- for the standard error): a run that is stopped
-                           leaves what it established, and which functions were running
+    --progress <FILE>      Log function starts, completions and rounds as JSON lines with
+                           elapsed_ms since the run started (- for standard error)
     --compiler <CC>        The compiler that built the units that have no record of their own
                            (no -g), gcc-X.Y.Z or clang-X.Y.Z (as --version prints it): its
                            version decides predefined macros (__GNUC__...) and some feature

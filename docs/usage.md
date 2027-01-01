@@ -1076,9 +1076,10 @@ To size `--timeout` for a program with constant-time marks, measure a run
 with the same `-j` and memory limit. Set `CVERIF_TIMING=1` to see the elapsed
 time of each round on standard error. With [`--progress`](output.md#progress-log),
 the log shows how many checks the round needs and the longest previous check
-or verification time among them (`expected_ms`). Reused results can shorten
-a round, and waiting for workers can make it longer. For example,
-eight checks that each need 10 seconds on two available workers take about
+or verification time among them (`expected_ms`). Subtract the `elapsed_ms`
+values on consecutive `round` events to see how far apart their starts were.
+Reused results can shorten a round, and waiting for workers can make it longer.
+For example, eight checks that each need 10 seconds on two workers take about
 40 seconds, even with `expected_ms` of 10000. The number of rounds depends on
 what each round finds.
 
@@ -1254,10 +1255,12 @@ it was asked.
 What this does not promise is in [limits.md](limits.md#general) (the limit is
 not a guarantee: the reading of the sources cannot be given up, and only this
 process's memory is counted).
-`--progress <file>` writes a line of JSON to the file as each function's verification
-starts and as it ends (`-` for the standard error), so a run that is stopped (killed,
-interrupted) leaves what it established and shows which functions were still running
-(see [output.md](output.md#progress-log)).
+
+`--progress <file>` logs each function's start and completion as JSON lines
+(`-` for standard error). The `elapsed_ms` timestamp uses one monotonic clock
+across workers and placements. If a run stops early, the log shows which
+functions finished and which were still running. See the
+[progress log format](output.md#progress-log).
 (The symbolic summaries of machine code, those of unproved code with `-v` and
 `--dump-binary`, have a short time budget of their own; they affect no status.)
 
