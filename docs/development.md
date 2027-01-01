@@ -141,6 +141,9 @@ or when the solver is dropped during panic unwinding. If the caller catches
 a panic in a search or unit propagation, dropping the solver later also saves
 the record. With `CVERIF_SAT_RECORD_ALL` as well, every solver saves its
 record on drop. The first save creates the directory and any missing parents.
+When two focused solves use the same list of variables in the same order,
+the second records a reference to that list. Use the current replay code for
+these records. It also reads older records with a full list per call.
 If saving fails, cverif reports the directory and the error on standard error
 and keeps the original solver diagnostic.
 `CVERIF_SAT_REPLAY=<file> cargo test --release --lib replay_a_record` replays a record

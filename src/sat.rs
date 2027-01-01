@@ -537,6 +537,9 @@ struct Record {
     dir: Option<std::path::PathBuf>,
     /// The calls: a tag, then its numbers (`op`).
     ops: Vec<u32>,
+    /// The last recorded list of variables for a focused solve, in `ops`.
+    /// Refinements can repeat it even across calls to add clauses.
+    focus: Option<std::ops::Range<usize>>,
 }
 
 impl Record {
@@ -554,6 +557,8 @@ impl Record {
     const CHECK_VARS: u32 = 8;
     /// Release proof steps at the same point in replay as in the recorded search.
     const TAKE_PROOF: u32 = 9;
+    /// Like FOCUSED, with the exact variable list of the previous focused call.
+    const SAME_FOCUS: u32 = 10;
 
     fn start() -> Option<Box<Record>> {
         static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
@@ -562,7 +567,7 @@ impl Record {
             .as_ref()?;
         Some(Box::new(Record {
             dir: Some(dir.clone()),
-            ops: Vec::new(),
+            ..Default::default()
         }))
     }
 
@@ -644,6 +649,7 @@ impl Record {
         s.record = None;
         s.paranoid = paranoid;
         let mut out = Vec::new();
+        let mut focus = None;
         let mut i = 0;
         let num = |i: &mut usize| {
             let n = ops[*i] as u64 | (ops[*i + 1] as u64) << 32;
@@ -671,11 +677,13 @@ impl Record {
                     let v = items(&mut i)[0];
                     s.pin(v);
                 }
-                Self::SOLVE | Self::FOCUSED => {
+                Self::SOLVE | Self::FOCUSED | Self::SAME_FOCUS => {
                     let max = num(&mut i);
                     s.prop_limit = num(&mut i);
                     let a = lits(items(&mut i));
-                    let vars = (tag == Self::FOCUSED).then(|| items(&mut i).to_vec());
+                    if tag == Self::FOCUSED {
+                        focus = Some(items(&mut i));
+                    }
                     // (Where the clock stopped this solve, its record follows.)
                     s.clock_at = None;
                     if ops.get(i) == Some(&Self::CLOCK) {
@@ -683,9 +691,10 @@ impl Record {
                         s.clock_at = Some(num(&mut i));
                         i += 1;
                     }
-                    out.push(match vars {
-                        None => s.solve(&a, max),
-                        Some(vars) => s.solve_focused(&a, max, &vars),
+                    out.push(if tag == Self::SOLVE {
+                        s.solve(&a, max)
+                    } else {
+                        s.solve_focused(&a, max, focus.expect("missing recorded focus"))
                     });
                 }
                 Self::CHECKING => s.enable_checking(),
@@ -2782,13 +2791,15 @@ impl Solver {
             return self.solve(assumptions, max_conflicts);
         }
         if let Some(r) = &mut self.record {
-            r.op(
-                Record::FOCUSED,
-                &[max_conflicts, self.prop_limit],
-                assumptions.iter().map(|l| l.0),
-            );
-            r.ops.push(vars.len() as u32);
-            r.ops.extend(vars.iter().copied());
+            let same = r.focus.as_ref().is_some_and(|range| r.ops[range.clone()] == *vars);
+            let tag = if same { Record::SAME_FOCUS } else { Record::FOCUSED };
+            r.op(tag, &[max_conflicts, self.prop_limit], assumptions.iter().map(|l| l.0));
+            if !same {
+                r.ops.push(vars.len() as u32);
+                let start = r.ops.len();
+                r.ops.extend_from_slice(vars);
+                r.focus = Some(start..r.ops.len());
+            }
         }
         if let Some(max) = assumptions.iter().max() {
             self.ensure_var(max.var());
@@ -5130,6 +5141,40 @@ mod tests {
     }
 
     #[test]
+    fn focused_records_only_share_identical_lists() {
+        let mut s = Solver::new();
+        s.record = Some(Box::default());
+        let mut answers = Vec::new();
+        let mut vars: Vec<_> = (0..128).collect();
+        for i in 0..6 {
+            if i == 2 {
+                vars.reverse();
+            } else if i == 4 {
+                vars.clear();
+            }
+            // Include unrelated calls between focused solves. A different
+            // order of the same variables can change the decisions.
+            s.add_clause(&[pos(i), neg(i + 1)]);
+            answers.push(s.solve(&[neg(i)], NO_LIMIT));
+            let start = s.record.as_ref().unwrap().ops.len();
+            answers.push(s.solve_focused(&[pos(i)], NO_LIMIT, &vars));
+            let call = &s.record.as_ref().unwrap().ops[start..];
+            if i % 2 == 0 {
+                assert_eq!(call[0], Record::FOCUSED);
+                assert_eq!(&call[8..], &vars);
+            } else {
+                assert_eq!(call[0], Record::SAME_FOCUS);
+                assert_eq!(call.len(), 7);
+            }
+        }
+        let (replayed, actual) = Record::replay(&s.record.as_ref().unwrap().ops, true);
+        assert_eq!(actual, answers);
+        assert_eq!(replayed.stats(), s.stats());
+        assert_eq!(replayed.model, s.model);
+        assert_eq!(replayed.model_open, s.model_open);
+    }
+
+    #[test]
     fn proof_drains_replay_across_focused_stops() {
         let mut s = Solver::new();
         s.record = Some(Box::default());
@@ -5190,7 +5235,7 @@ mod tests {
         s.check = false;
         s.record = Some(Box::new(Record {
             dir: Some(dir.clone()),
-            ops: Vec::new(),
+            ..Default::default()
         }));
         s.add_clause(&[pos(0), pos(1), pos(2)]);
         let stray = s.watches[neg(0).0 as usize][0];
@@ -5234,7 +5279,7 @@ mod tests {
         let save = |assumption: Lit| {
             let mut record = Record {
                 dir: Some(dir.clone()),
-                ops: Vec::new(),
+                ..Default::default()
             };
             record.op(Record::ADD, &[], [pos(0).0]);
             record.op(Record::SOLVE, &[NO_LIMIT, NO_LIMIT], [assumption.0]);
@@ -5255,7 +5300,7 @@ mod tests {
         let mut s = Solver::new();
         s.record = Some(Box::new(Record {
             dir: Some(dir.clone()),
-            ops: Vec::new(),
+            ..Default::default()
         }));
         s.add_clause(&[neg(0), pos(1)]);
         s.add_clause(&[neg(0), neg(1)]);
@@ -5285,7 +5330,7 @@ mod tests {
             let mut s = Solver::new();
             s.record = Some(Box::new(Record {
                 dir: Some(dir.clone()),
-                ops: Vec::new(),
+                ..Default::default()
             }));
             s.add_clause(&[pos(0)]);
             s.solve(&[neg(0)], NO_LIMIT);
