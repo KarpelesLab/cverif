@@ -14,6 +14,7 @@ pub(super) struct Control {
     pub labels: usize,
     pub named: Vec<labels::Label>,
     pub atomic: bool,
+    pub elided_allocation: bool,
     pub const_calls: HashMap<u32, constant::Call>,
     pub const_arrays: HashMap<u32, constant::Data>,
     pub pending: Vec<(u32, StmtExpr)>,

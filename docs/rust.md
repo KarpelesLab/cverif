@@ -1006,11 +1006,13 @@ only ordinary text, escaped braces and plain `{}` fields. Each field
 takes a string literal. Captures, format specifiers and other arguments
 leave the function `UNSUPPORTED`.
 
-For both `Vec` and `String`, the proof records the assumption that
+You can also call these methods directly, as in `vec![x, 2].len()`
+and `format!("").is_empty()`. For both `Vec` and `String`, the proof
+records the assumption that
 Rust may elide allocation and deallocation. When rustc keeps a call
 to `__rust_no_alloc_shim_is_unstable_v2`, the verifier executes the
 linked instructions. A missing shim or an unmatched call that may
-construct or drop the local leaves the function `UNSUPPORTED`.
+construct or drop the value leaves the function `UNSUPPORTED`.
 Access to the buffer, moves and mutation also leave that function
 unsupported. The rest of the crate is still read.
 

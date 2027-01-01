@@ -2661,7 +2661,7 @@ pub(crate) fn parse_unit(
                 if library.map_or(macro_calls.standard_alloc, |lib| lib.standard_alloc) {
                     parser.prog.rust.get_mut(&id).unwrap().standard_alloc = true;
                 }
-                if !parser.owned_lengths.is_empty() {
+                if parser.control.elided_allocation {
                     parser.prog.rust.get_mut(&id).unwrap().elided_allocation = true;
                 }
                 if parser.unchecked {

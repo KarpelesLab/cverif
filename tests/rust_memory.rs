@@ -5437,6 +5437,11 @@ fn rust_literal_vec_and_format_length_follow_the_linked_shim() {
         VEC_LENGTH,
         &VEC_LENGTH.replace(": alloc::vec::Vec<u8>", ""),
         FORMAT_LENGTH,
+        &VEC_LENGTH.replace(
+            "let x: alloc::vec::Vec<u8> = vec![1, 2];\n    x.len()",
+            "vec![1, 2].len()",
+        ),
+        &FORMAT_LENGTH.replace("let x = format!(\"ab\");\n    x.len()", "format!(\"ab\").len()"),
     ] {
         let f = check(source, &code, shim);
         assert_eq!(f.status, Status::Proved);
@@ -5473,6 +5478,43 @@ fn rust_vec_length_in_a_nested_move_requires_ownership() {
             let result = raw(&src, two);
             assert!(matches!(result, Status::Unsupported(_)), "{body}: {result:?}");
         }
+    }
+}
+
+#[test]
+fn rust_temporary_lengths_evaluate_the_receiver_at_the_call() {
+    let two = &[2, 0x20, 0x70, 0x47];
+    let one = &[1, 0x20, 0x70, 0x47];
+    let source = |body: &str| {
+        format!(
+            r#"#![no_std]
+            #[macro_use] extern crate alloc;
+            #[no_mangle] fn f(n: u8) -> usize {{ {body} }}"#
+        )
+    };
+    for body in [
+        "vec![1, 2].len()",
+        "let len = alloc::vec![n; 2].len(); len",
+        "use alloc::vec as bytes; bytes![n, 7].len()",
+        "let n = 1; vec![n, 2u8].len() + (!n) as usize - 254",
+        "vec![n; 0].is_empty() as usize + 1",
+        r#"format!("é").len()"#,
+        r#"let length = ::alloc::format!("{}", "xy").len(); length"#,
+        r#"use alloc::format as text; text!("{{}}").len()"#,
+        r#"if n == 0 { vec![n, n].len() } else { format!("ab").len() }"#,
+    ] {
+        let src = source(body);
+        assert_eq!(raw(&src, two), Status::Proved, "{body}");
+        assert!(matches!(raw(&src, one), Status::Mismatch(_)), "{body}");
+    }
+    for body in [
+        "vec![n; 2].capacity()",
+        "vec![unsafe { core::ptr::read_volatile(&n) }; 0].len()",
+        r#"format!("{n}").len()"#,
+        r#"format!("ab").as_ptr() as usize"#,
+        "use core::stringify as vec; vec![1, 2].len()",
+    ] {
+        assert!(matches!(raw(&source(body), two), Status::Unsupported(_)), "{body}");
     }
 }
 

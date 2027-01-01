@@ -41,22 +41,18 @@ impl<'a> Parser<'_, 'a> {
         } else {
             return Ok(None);
         };
-        let rooted = init.eat("::");
-        let Some(spelling) = macros::invocation(&mut init) else {
+        let Some((kind, args)) = self.allocation_args(&mut init)? else {
             return Ok(None);
         };
-        let Some(kind) = self.names.alloc_macro(self.module, &spelling, rooted)? else {
+        // A following method observes the temporary directly. Parse
+        // the whole expression before choosing the binding's type.
+        if !init.eat(";") {
             return Ok(None);
-        };
+        }
         if annotation.is_some_and(|expected| expected != kind) {
             return Err("unexpected Rust allocation macro for local type".into());
         }
-        init.expect("!")?;
-        let (len, eval) = match kind {
-            AllocMacro::Vec => self.vec_length(init.group("[")?, element)?,
-            AllocMacro::Format => (format_length(init.group("(")?)?, SK::Empty),
-        };
-        init.expect(";")?;
+        let (len, reads) = self.allocation_length(kind, args, element)?;
         // Like a local closure, the binding participates in shadowing, but
         // the scope entry itself must never be read as an ordinary value.
         let id = self.locals.len() as u32;
@@ -67,10 +63,51 @@ impl<'a> Parser<'_, 'a> {
         self.scope.push(id);
         self.owned_lengths.insert(id, len);
         *c = init;
-        Ok(Some(eval))
+        Ok(Some(if reads.is_empty() { SK::Empty } else { SK::Block(reads) }))
     }
 
-    fn vec_length(&mut self, mut args: Cursor<'a>, mut element: Option<TypeId>) -> Result<(u32, SK)> {
+    /// Direct calls such as `vec![x, 2].len()` have no binding. Keep
+    /// the element reads on the branch that evaluates the receiver.
+    pub(super) fn temporary_length(&mut self, c: &mut Cursor<'a>) -> Result<Option<Expr>> {
+        let mut call = *c;
+        if self.generics.is_none() {
+            return Ok(None);
+        }
+        let Some((kind, args)) = self.allocation_args(&mut call)? else {
+            return Ok(None);
+        };
+        let (len, reads) = self.allocation_length(kind, args, None)?;
+        let value = self.owned_length_method(c.loc(), len, &mut call)?;
+        *c = call;
+        Self::capture_prefix(reads, value).map(Some)
+    }
+
+    fn allocation_args(&self, call: &mut Cursor<'a>) -> Result<Option<(AllocMacro, Cursor<'a>)>> {
+        let rooted = call.eat("::");
+        let Some(spelling) = macros::invocation(call) else {
+            return Ok(None);
+        };
+        let Some(kind) = self.names.alloc_macro(self.module, &spelling, rooted)? else {
+            return Ok(None);
+        };
+        call.expect("!")?;
+        Ok(Some((kind, call.group(call.peek())?)))
+    }
+
+    fn allocation_length(
+        &mut self,
+        kind: AllocMacro,
+        args: Cursor<'a>,
+        element: Option<TypeId>,
+    ) -> Result<(u32, Vec<Stmt>)> {
+        self.control.elided_allocation = true;
+        match kind {
+            AllocMacro::Vec => self.vec_length(args, element),
+            AllocMacro::Format => Ok((format_length(args)?, Vec::new())),
+        }
+    }
+
+    fn vec_length(&mut self, mut args: Cursor<'a>, mut element: Option<TypeId>) -> Result<(u32, Vec<Stmt>)> {
         let mut len = 0u32;
         let empty = args.t.is_empty();
         let mut locals = Vec::new();
@@ -126,7 +163,7 @@ impl<'a> Parser<'_, 'a> {
                 kind: SK::Expr(self.resolve(value, element)?),
             });
         }
-        Ok((len, if reads.is_empty() { SK::Empty } else { SK::Block(reads) }))
+        Ok((len, reads))
     }
 
     pub(super) fn owned_length_method(&mut self, loc: Loc, len: u32, c: &mut Cursor<'a>) -> Result<Expr> {

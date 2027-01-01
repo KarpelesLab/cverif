@@ -1288,6 +1288,9 @@ impl<'a> Parser<'_, 'a> {
         if let Some(item) = self.nonzero_member(c) {
             return self.nonzero_item(loc, item, c, depth);
         }
+        if let Some(value) = self.temporary_length(c)? {
+            return Ok(value);
+        }
         match c.peek() {
             "::" => {
                 let path = methods::qualified(c, &self.names, self.module)?;
