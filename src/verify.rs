@@ -196,6 +196,8 @@ struct SpareState {
     threads: usize,
     /// The first part is not over.
     first: bool,
+    /// The planner has no work to make ahead of the current round.
+    forecast_idle: bool,
     /// The round of checks the first part is waiting for.
     round: Option<Round>,
     /// Checks of that round not finished yet.
@@ -213,12 +215,23 @@ struct SpareState {
 }
 
 impl SpareState {
-    /// While the first part runs, leave half the workers to the checks.
-    /// A memory slot can be scarcer than a worker. Leave room for pending
-    /// checks and at least one slot between rounds for the next one.
+    /// Share the workers that can actually run, including between rounds.
+    /// With 64 workers but seven memory slots, letting six ordinary jobs
+    /// start can serialize a whole round and prevent any work ahead (#267).
+    fn other_share(&self, usable: usize) -> usize {
+        if self.forecast_idle {
+            // A slow check can be all that is left. Lend unused memory
+            // slots to ordinary work, keeping one for the next round.
+            (self.threads / 2).min(usable.saturating_sub(1))
+        } else {
+            usable / 2
+        }
+    }
+
     fn room(&self, slots: usize) -> usize {
         if self.first {
-            (self.threads / 2).min(self.threads.min(slots).saturating_sub(self.pending.max(1)))
+            let usable = self.threads.min(slots);
+            self.other_share(usable).min(usable.saturating_sub(self.pending))
         } else {
             self.threads
         }
@@ -227,10 +240,14 @@ impl SpareState {
     /// Capacity for checks, including those made ahead. Reserve the
     /// second queue's full share even between jobs, so a worker taking
     /// its next function cannot race a check starting on another thread.
-    /// Release the reservation as the queue drains.
+    /// Release the reservation as the queue drains. A falling memory
+    /// budget cannot take a slot back from a function already running.
     fn check_capacity(&self, slots: usize) -> usize {
-        let other = (self.running + self.others).min(self.threads / 2);
-        self.threads.min(slots).saturating_sub(other)
+        let usable = self.threads.min(slots);
+        let other = (self.running + self.others)
+            .min(self.other_share(usable))
+            .max(self.running);
+        usable.saturating_sub(other)
     }
 
     fn has_check(&self) -> bool {
@@ -275,6 +292,7 @@ impl Spare {
             state: std::sync::Mutex::new(SpareState {
                 threads,
                 first: true,
+                forecast_idle: false,
                 round: None,
                 pending: 0,
                 checks: 0,
@@ -289,6 +307,14 @@ impl Spare {
 
     fn state(&self) -> std::sync::MutexGuard<'_, SpareState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn forecast_idle(&self, idle: bool) {
+        let mut s = self.state();
+        if s.forecast_idle != idle {
+            s.forecast_idle = idle;
+            self.changed.notify_all();
+        }
     }
 
     fn wait<'a>(&self, s: std::sync::MutexGuard<'a, SpareState>) -> std::sync::MutexGuard<'a, SpareState> {
@@ -25846,7 +25872,8 @@ mod tests {
         let spare = super::Spare::new(64, 100);
         let mut s = spare.state();
         assert_eq!(s.room(1), 0);
-        assert_eq!(s.room(7), 6);
+        assert_eq!(s.room(7), 3);
+        assert_eq!(s.check_capacity(7), 4);
         s.pending = 4;
         assert_eq!(s.room(7), 3);
         assert_eq!(s.room(3), 0);
@@ -25856,13 +25883,47 @@ mod tests {
     }
 
     #[test]
+    fn an_idle_forecast_lends_memory_slots_until_more_checks_are_ready() {
+        let pool = super::Spare::new(64, 100);
+        pool.state().pending = 1;
+        // Reserving 32 ordinary workers against only seven slots used
+        // to leave no space for a second check, even before any started.
+        assert_eq!(pool.state().room(7), 3);
+        assert_eq!(pool.state().check_capacity(7), 4);
+        pool.forecast_idle(true);
+        {
+            let mut s = pool.state();
+            assert_eq!(s.room(7), 6);
+            assert_eq!(s.check_capacity(7), 1);
+            assert_eq!(s.room(1), 0);
+            assert_eq!(s.room(usize::MAX), 32);
+            s.pending = 5;
+            assert_eq!(s.room(7), 2);
+            s.pending = 1;
+            s.running = 6;
+        }
+        // No new ordinary job may take a returned slot until both
+        // queues once again fit. Running work stays accounted for.
+        pool.forecast_idle(false);
+        let mut s = pool.state();
+        for running in (3..=6).rev() {
+            s.running = running;
+            assert!(!s.has_other(7));
+            assert_eq!(s.check_capacity(7), 7 - running);
+        }
+        s.running = 2;
+        assert!(s.has_other(7));
+        assert_eq!(s.check_capacity(7), 4);
+    }
+
+    #[test]
     fn checks_made_ahead_leave_the_second_queue_its_slots_until_it_drains() {
         let pool = super::Spare::new(64, 20);
         pool.start(|| vec![(); 8]);
         let mut s = pool.state();
         assert_eq!(s.check_capacity(usize::MAX), 4);
-        assert_eq!(s.check_capacity(5), 1);
-        assert_eq!(s.check_capacity(3), 0);
+        assert_eq!(s.check_capacity(5), 3);
+        assert_eq!(s.check_capacity(3), 2);
         s.pending = 8;
         // A full round leaves no room for other work now. A forecast
         // must still leave room for it when the round gets smaller.
@@ -25872,9 +25933,12 @@ mod tests {
         s.others = 1;
         s.running = 2;
         assert_eq!(s.check_capacity(8), 5);
+        assert_eq!(s.check_capacity(3), 1);
+        assert_eq!(s.check_capacity(1), 0);
         s.others -= 1;
         s.running += 1;
         assert_eq!(s.check_capacity(8), 5);
+        assert_eq!(s.check_capacity(3), 0);
         s.running = 0;
         assert_eq!(s.check_capacity(8), 8);
     }

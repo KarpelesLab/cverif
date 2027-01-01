@@ -744,6 +744,9 @@ impl<'a> Ahead<'a> {
     /// Round `index` of the pass (from 0) starts, with the checks `jobs`.
     pub(super) fn round_starts(&self, index: usize, jobs: &[Job]) {
         let mut st = self.lock();
+        if let Some(pool) = &self.run.opts.spare {
+            pool.forecast_idle(false);
+        }
         st.now = Some(Now {
             index,
             jobs: jobs.to_vec(),
@@ -969,10 +972,9 @@ impl<'a> Ahead<'a> {
             }
             // (No room now: the rounds are foreseen once there is, whether or not something
             // changes meanwhile.  Nothing may: the checks of the round can all be waiting.)
-            // The second queue can occupy every slot except the one
-            // needed for the current round. Recheck as it drains, even
-            // when a long-running check supplies no news to the planner.
-            if self.make_no_more(&mut st) || self.run.opts.spare.is_some() && self.most() < 2 {
+            // Plan even when the other queue has borrowed every spare
+            // slot. New work below will reclaim them as its jobs end.
+            if self.make_no_more(&mut st) || self.run.opts.spare.is_some() && crate::mem::parallel_capacity() < 2 {
                 drop(self.wake.wait_timeout(st, TICK));
                 continue;
             }
@@ -1001,6 +1003,9 @@ impl<'a> Ahead<'a> {
                 let rest = (st.now.as_ref()).is_some_and(|now| now.found.len() + st.held >= now.jobs.len());
                 if st.held > 0 && st.tasks.is_empty() && st.news == seen && rest {
                     st.released = true;
+                }
+                if let Some(pool) = &self.run.opts.spare {
+                    pool.forecast_idle(st.tasks.is_empty() && st.news == seen);
                 }
             }
             // A thread for each check that waits for one, up to as many as `-j` allows.

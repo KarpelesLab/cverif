@@ -975,9 +975,15 @@ Checks have priority. Idle workers can take functions from the second queue,
 which holds every other function. The same pool of up to `-j` workers
 handles the current round and the second queue. A worker can reuse memory
 from either kind of job. Until the checks finish, the second queue can use at most half
-the workers that actually started. Before starting another function, the pool
-also leaves room under the current memory budget for pending checks, or for
-one check between rounds. A worker waiting for memory chooses its job once
+the workers that actually started. When memory allows fewer simultaneous
+proofs than there are workers, the pool initially reserves half the available
+slots for checks, rounding up. For example, seven memory slots allow three
+ordinary functions and four checks to run together, even with `-j 64`.
+If the planner finds no checks to make ahead, ordinary functions can use the
+unused slots. The pool still leaves room for pending checks and at least one
+slot between rounds. When the next round starts or the planner finds more
+work, checks get those slots back as ordinary functions finish.
+A worker waiting for memory chooses its job once
 memory is available, so a newly queued check takes priority. Jobs already in
 progress keep running if the budget shrinks. With just one worker or memory
 slot, no other function starts before the checks are over.
