@@ -987,7 +987,9 @@ ordinary functions and four checks to run together, even with `-j 64`.
 Once the planner counts the checks it can make ahead, ordinary functions can
 use any slots left over. With one check left in the round and one to make
 ahead, five ordinary functions can use the remaining slots. With room for
-all 64 workers, the same two checks leave 62 workers free. The pool still
+all 64 workers, the same two checks leave 62 workers free. If planning is
+disabled or stops for the rest of a pass, only the current round needs
+slots once any checks already running ahead have stopped. The pool still
 keeps at least one slot between rounds. When the next round starts or the
 planner finds more work, checks get those slots back as ordinary functions
 finish.

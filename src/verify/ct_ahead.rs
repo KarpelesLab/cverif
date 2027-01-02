@@ -573,6 +573,13 @@ impl Drop for Taken<'_, '_> {
         if st.tasks.iter().any(|t| t.id == self.id) {
             st.lost(self.id, self.job);
         }
+        // A stopped check counts until its worker actually finishes.
+        if st.troubled
+            && st.tasks.is_empty()
+            && let Some(pool) = &self.ahead.run.opts.spare
+        {
+            pool.forecast(Some(0));
+        }
         drop(st);
         self.ahead.wake.notify_all();
     }
@@ -780,9 +787,19 @@ impl<'a> Ahead<'a> {
         st.held -= 1;
     }
 
-    /// Round `index` of the pass (from 0) starts, with the checks `jobs`.
-    pub(super) fn round_starts(&self, index: usize, jobs: &[Job]) {
+    /// The system could not start the planner. Reuse finished checks,
+    /// but do not keep a round history or reserve workers for it.
+    pub(super) fn no_planner(&self) {
         let mut st = self.lock();
+        st.troubled = true;
+        st.released = true;
+    }
+
+    /// Round `index` of the pass (from 0) starts, with the checks `jobs`.
+    /// Whether work ahead can still use slots beside this round (#267).
+    pub(super) fn round_starts(&self, index: usize, jobs: &[Job]) -> bool {
+        let mut st = self.lock();
+        let planning = (self.plans && !st.troubled) || !st.tasks.is_empty();
         if let Some(pool) = &self.run.opts.spare {
             pool.forecast(None);
         }
@@ -795,6 +812,7 @@ impl<'a> Ahead<'a> {
         st.news += 1;
         drop(st);
         self.wake.notify_all();
+        planning
     }
 
     /// A thread of the round takes up one of the checks of the round in progress (to find
@@ -1030,7 +1048,7 @@ impl<'a> Ahead<'a> {
             let took = started.elapsed();
             let mut st = self.lock();
             self.at("foreseen");
-            if !look.stale && st.log.len() == look.ended {
+            if !look.stale && !st.troubled && st.log.len() == look.ended {
                 // What the rounds as foreseen now do not ask for is stopped.
                 for at in (0..st.tasks.len()).rev() {
                     if !look.wanted.contains(&st.tasks[at].id) && !st.tasks[at].adopted {
@@ -1455,6 +1473,24 @@ mod tests {
             assert!(taken.out.report.detail.is_some());
             assert_eq!(taken.out.bytes, result.out.bytes);
             assert_eq!(taken.out.cov, result.out.cov);
+        });
+    }
+
+    #[test]
+    fn a_pass_that_stopped_planning_releases_its_reservation() {
+        pass(None, |ahead| {
+            assert!(ahead.round_starts(0, &[JOB]));
+            ahead.lock().tasks.push(taken(1, 1));
+            // A round that gave up a check stops all further planning.
+            ahead.round_ends(&[(None, false)], false);
+            assert!(ahead.round_starts(1, &[JOB]), "the stopped worker is still running");
+            ahead.lock().tasks.clear();
+            ahead.round_ends(&[(None, false)], false);
+            assert!(!ahead.round_starts(2, &[JOB]));
+        });
+        pass(None, |ahead| {
+            ahead.no_planner();
+            assert!(!ahead.round_starts(0, &[JOB]));
         });
     }
 

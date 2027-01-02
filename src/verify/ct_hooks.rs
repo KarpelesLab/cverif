@@ -3567,7 +3567,9 @@ fn ct_pass(
         let planner = std::thread::Builder::new()
             .name("cverif-ahead".into())
             .stack_size(8 << 20);
-        let _ = planner.spawn_scoped(s, move || ahead.plan(s, foresee));
+        if planner.spawn_scoped(s, move || ahead.plan(s, foresee)).is_err() {
+            ahead.no_planner();
+        }
         ct_rounds(&run, outs, fids, ats, late, kept, Rounds::Made(Some(ahead)))
     });
     // (What one of those threads ended on, if one failed: raised here, as a worker's is.)
@@ -4286,11 +4288,9 @@ fn ct_rounds(
                             .unwrap_or(0)
                     });
                 }
-                if let Some(ahead) = ahead {
-                    ahead.round_starts(made, &jobs);
-                }
+                let planning = ahead.is_some_and(|ahead| ahead.round_starts(made, &jobs));
                 match &opts.spare {
-                    Some(pool) => pool.checks(idx.len(), |i| check(i as u32)),
+                    Some(pool) => pool.checks(idx.len(), planning, |i| check(i as u32)),
                     None => run_jobs(&idx, opts.jobs, check),
                 }
             }

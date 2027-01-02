@@ -351,7 +351,7 @@ impl Spare {
     /// Make the `count` checks of a round of the first part on the workers, and return what
     /// `work` returns for each, in order (as `run_jobs` does on threads of its own).  The
     /// workers must be running (see `Spare::next`).
-    pub(crate) fn checks<R: Send>(&self, count: usize, work: impl Fn(usize) -> R + Sync) -> Vec<R> {
+    pub(crate) fn checks<R: Send>(&self, count: usize, planning: bool, work: impl Fn(usize) -> R + Sync) -> Vec<R> {
         let results: std::sync::Mutex<Vec<Option<R>>> = std::sync::Mutex::new((0..count).map(|_| None).collect());
         let run = |i: usize| {
             let r = work(i);
@@ -396,6 +396,12 @@ impl Spare {
         let end = End(self);
         let mut s = self.state();
         (s.round, s.pending) = (Some(Round { work, next: 0, count }), count);
+        // Without a planner the current round is all the demand.
+        // Publish this together with its size so the other queue
+        // cannot borrow the first round's slots before it starts.
+        if !planning {
+            s.forecast = Some(0);
+        }
         self.changed.notify_all();
         while s.pending > 0 {
             s = self.wait(s);
@@ -26178,6 +26184,19 @@ mod tests {
     }
 
     #[test]
+    fn without_a_planner_only_the_checks_of_the_round_need_slots() {
+        let spare = super::Spare::new(64, 0);
+        // One worker suffices to observe the pool's decisions in order.
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| spare.serve(|_| unreachable!()));
+            let slots = spare.checks(4, false, |_| spare.state().room(7));
+            spare.release();
+            worker.join().unwrap();
+            assert_eq!(slots, [3, 4, 5, 6]);
+        });
+    }
+
+    #[test]
     fn a_small_forecast_lends_only_slots_neither_round_needs() {
         let pool = super::Spare::new(64, 100);
         pool.state().pending = 1;
@@ -26333,7 +26352,7 @@ mod tests {
                     })
                     .collect();
                 for round in [3usize, 0, 17, 1] {
-                    let r = spare.checks(round, |i| {
+                    let r = spare.checks(round, true, |i| {
                         ids.lock().unwrap().insert(std::thread::current().id());
                         job(false);
                         i * 10 + round
@@ -26343,7 +26362,7 @@ mod tests {
                 first.store(false, SeqCst);
                 spare.release();
                 // (After the first part a round is made by its caller: no worker is promised.)
-                assert_eq!(spare.checks(2, |i| i), [0, 1]);
+                assert_eq!(spare.checks(2, true, |i| i), [0, 1]);
                 for w in workers {
                     w.join().unwrap();
                 }
@@ -26367,7 +26386,7 @@ mod tests {
         std::thread::scope(|s| {
             let workers: Vec<_> = (0..2).map(|_| s.spawn(|| spare.serve(|_| ()))).collect();
             let r = quiet(&mut || {
-                spare.checks(4, |i| {
+                spare.checks(4, true, |i| {
                     if i == 1 {
                         std::panic::resume_unwind(Box::new("check"));
                     }
@@ -26375,7 +26394,7 @@ mod tests {
             });
             assert_eq!(*r.unwrap_err().downcast::<&str>().unwrap(), "check");
             // (The pool still works.)
-            assert_eq!(spare.checks(3, |i| i + 1), [1, 2, 3]);
+            assert_eq!(spare.checks(3, true, |i| i + 1), [1, 2, 3]);
             spare.release();
             for w in workers {
                 w.join().unwrap();
