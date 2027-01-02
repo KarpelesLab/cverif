@@ -197,6 +197,30 @@ fn repeated_settings_combine_and_override_the_global_limits_in_either_order() {
 }
 
 #[test]
+fn a_rust_export_with_colons_keeps_its_full_name() {
+    let dir = pair_dir("rust");
+    fs::write(dir.join("pair.nm"), "10000 4 T one::two\n10004 4 T dec\n").unwrap();
+    fs::write(
+        dir.join("pair.rs"),
+        r#"#![no_std]
+        #[unsafe(export_name = "one::two")]
+        pub extern "C" fn add(x: u32) -> u32 { x.wrapping_add(1) }
+        "#,
+    )
+    .unwrap();
+    let json = report(pair(&dir).args([
+        "--only",
+        "one::two",
+        "--function-limits",
+        "one::two:max-steps=120",
+        "pair.rs",
+    ]));
+    let result = entry(&json, "one::two");
+    assert!(result.contains("\"status\":\"proved\""), "{result}");
+    check_limits(result, 120, 40, 2000, 500_000, 300);
+}
+
+#[test]
 fn cache_keys_use_the_limits_of_each_function() {
     let dir = pair_dir("cache");
     // Neither a proof nor a bounded result may be reused under a different step limit.

@@ -454,9 +454,19 @@ pub fn parse_symbols(text: &str) -> Result<SymInfo, String> {
         return Ok(parse_map(text));
     }
     let mut info = SymInfo::default();
+    let mut sysv_prefix = String::new();
     for (ln, raw) in text.lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(file) = line.strip_prefix("Symbols from ").filter(|s| s.ends_with(':')) {
+            // GNU nm heads archive members as lib.a[unit.o]: but
+            // prefixes the actual rows with lib.a:unit.o:.
+            sysv_prefix = match file.strip_suffix("]:").and_then(|s| s.rsplit_once('[')) {
+                Some((archive, member)) => format!("{archive}:{member}:"),
+                None => file.to_string(),
+            };
             continue;
         }
         let bad = || format!("symbol table line {}: expected 'address [size] type name'", ln + 1);
@@ -480,15 +490,22 @@ pub fn parse_symbols(text: &str) -> Result<SymInfo, String> {
                 }
                 continue;
             };
-            (name, class, addr) = (f[0], f[2].chars().next().unwrap_or('?'), a);
+            // System V nm -A prefixes the name with the file in the
+            // heading. Colons within the exported name belong to it.
+            name = f[0].strip_prefix(&sysv_prefix).unwrap_or(f[0]);
+            (class, addr) = (f[2].chars().next().unwrap_or('?'), a);
             size = (!f[4].is_empty()).then(|| hex(f[4]).unwrap_or(0));
         } else {
             // `nm -A` puts the file before the address in BSD format and before the
-            // name in POSIX format, separated by a colon.
+            // name in POSIX format, followed by a space. Do not strip
+            // part of a Rust path such as sample::add (even a hex suffix).
             let first_end = line.find(char::is_whitespace).unwrap_or(line.len());
-            let line = match line[..first_end].rsplit_once(':') {
-                Some((_, first)) => line[first_end - first.len()..].trim_start(),
-                None => line,
+            let token = &line[..first_end];
+            let line = match token.rsplit_once(':') {
+                Some((file, first)) if first.is_empty() || (!file.ends_with(':') && hex64(first).is_some()) => {
+                    line[first_end - first.len()..].trim_start()
+                }
+                _ => line,
             };
             let f: Vec<&str> = line.split_whitespace().collect();
             if f.len() < 2
@@ -527,7 +544,10 @@ pub fn parse_symbols(text: &str) -> Result<SymInfo, String> {
                 marks = f[3 + sized as usize..].to_vec();
             } else if let Some(a) = posix_addr {
                 // POSIX: name type value [size]
-                (name, class, addr) = (f[0], f[1].chars().next().unwrap(), a);
+                // A hex suffix mistaken for a BSD address is part of
+                // the name here. A POSIX file prefix ends in a colon.
+                name = if token.ends_with(':') { f[0] } else { token };
+                (class, addr) = (f[1].chars().next().unwrap(), a);
                 size = f.get(3).and_then(|v| hex(v));
                 marks = f[3 + size.is_some() as usize..].to_vec();
             } else if one(f[0]) || one(f[1]) {
@@ -541,8 +561,6 @@ pub fn parse_symbols(text: &str) -> Result<SymInfo, String> {
                 return Err(bad());
             }
         }
-        // System V `nm -A` prefixes the symbol's name.
-        let name = name.rsplit(':').next().unwrap_or(name);
         let (tags, callback) = Tag::parse_words(&marks, ln + 1)?;
         if name.is_empty() || name.starts_with('$') {
             if callback || !tags.is_empty() {
@@ -1202,6 +1220,23 @@ mod tests {
                 "{table}"
             );
         }
+    }
+
+    #[test]
+    fn nm_preserves_colons_in_exported_names() {
+        for table in [
+            "00010000 4 T sample::add\n00010004 T one:two\n",
+            "fw.o:00010000 4 T sample::add\nfw.o:00010004 T one:two\n",
+            "sample::add T 10000 4\none:two T 10004 4\n",
+            "fw.o: sample::add T 10000 4\nfw.o: one:two T 10004 4\n",
+            "Symbols from fw.o:\nfw.o:sample::add |10000| T |FUNC|4||.text\nfw.o:one:two |10004| T |FUNC|4||.text\n",
+            "Symbols from lib.a[fw.o]:\nlib.a:fw.o:sample::add |10000| T |FUNC|4||.text\nlib.a:fw.o:one:two |10004| T |FUNC|4||.text\n",
+        ] {
+            let info = parse_symbols(table).unwrap();
+            let names: Vec<_> = info.symbols.iter().map(|s| s.name.as_str()).collect();
+            assert_eq!(names, ["sample::add", "one:two"], "{table}");
+        }
+        assert_eq!(parse_symbols("one:add T 10000 4").unwrap().symbols[0].name, "one:add");
     }
 
     #[test]
