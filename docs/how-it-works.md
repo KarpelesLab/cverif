@@ -2870,6 +2870,15 @@ round one loop each. Time grows faster than the number of loops: on one
 machine 140 calls took 1.3 s, 200 calls 2 s, 400 calls 7 s and 1000 calls
 51 s.
 
+A sample path can take one arm of a branch on every iteration of a loop.
+A cut point in that arm can then look as good as the loop head, even though
+another path can skip it indefinitely. When a sample pairs several disjoint
+loops, cverif also tries pairing the same machine addresses with source
+blocks that every cycle of the respective loop passes through. It tries
+this before cutting one loop at a time, which can spend the work budget
+unrolling the others. The base case and induction steps still check every
+pairing used in the proof.
+
 Loops unrolled with a remainder are proved too
 (clang's unroll-by-N with the remainder after the loop, gcc
 `-funroll-loops` entering a chain of copies Duff-style before it): N source

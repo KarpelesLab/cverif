@@ -1279,6 +1279,14 @@ impl CLoop {
     }
 }
 
+/// Loops of this function with no body blocks in common.
+fn disjoint_own_loops(loops: &[CLoop]) -> bool {
+    let mut seen = HashSet::new();
+    loops
+        .iter()
+        .all(|l| cut_chain(l.head) == 0 && l.inside.iter().all(|&b| seen.insert(b)))
+}
+
 /// Does the jump from block `b` back to `head` never go on into the loop?  The block ends by
 /// setting a local to zero (a null pointer), the head tests nothing but that local against
 /// zero, and the test fails for zero: `for (p = first; p != NULL; p = NULL)`, a loop over a
@@ -3280,13 +3288,7 @@ fn explore_paths(
     // a later loop can skip all the earlier ones. Give the initial search
     // longer to find paths through several loops. The prefix proof can
     // then use the state left by the preceding iterations.
-    let mut seen = HashSet::new();
-    let disjoint = !long
-        && avoid.is_empty()
-        && loops.len() >= 4
-        && loops
-            .iter()
-            .all(|l| cut_chain(l.head) == 0 && l.inside.iter().all(|&b| seen.insert(b)));
+    let disjoint = !long && avoid.is_empty() && loops.len() >= 4 && disjoint_own_loops(loops);
     let share = left(ctx) / if disjoint { 3 } else { BLIND_SHARE };
     let w0 = ctx.work();
     ctx.prof_enter(|| "blind".into());
@@ -15134,6 +15136,30 @@ fn plans_of(
             plans.retain(|p| !same(p, &inner));
             plans.insert(0, inner);
             front += 1;
+        }
+        // A sample can take the same arm of a branch on every iteration,
+        // making that arm look like a loop head. On another path it can
+        // be skipped indefinitely. Before trying one loop at a time (and
+        // unrolling the rest), also pair the same addresses with blocks
+        // that cut every cycle, as in prefix_plan.
+        if first.len() == loops.len() && side.is_empty() && disjoint_own_loops(loops) {
+            let every: Option<Vec<Pair>> = first
+                .iter()
+                .zip(loops)
+                .zip(by_loop)
+                .map(|((p, l), pairs)| {
+                    pairs
+                        .iter()
+                        .copied()
+                        .find(|q| q.pc == p.pc && cycles_cut(job, chains, l, &[q.block]))
+                })
+                .collect();
+            if let Some(every) = every
+                && !plans[..front].iter().any(|p| same(p, &every))
+            {
+                plans.insert(front, every);
+                front += 1;
+            }
         }
         // Loops that are copies of one another (the same loop written several times
         // over, one after the other): the right cut of each is at the same block of

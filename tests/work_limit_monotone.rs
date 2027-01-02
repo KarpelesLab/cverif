@@ -1,5 +1,5 @@
 //! A larger work budget must not lose the proof of a loop that a smaller one finds
-//! (issue #239).
+//! (issues #239 and #311).
 //!
 //! `paint` clears a border, fills the pixels after it with one of two values (two loops of
 //! its own, one per value) and clears what is left; clang 22 at `-O2 -funroll-loops` unrolls
@@ -292,13 +292,14 @@ fn source(test: &str) -> PathBuf {
 }
 
 /// Assemble `asm` as `tag` in the directory of `test`; `None` when the toolchain is missing.
-fn assemble(test: &str, tag: &str, asm: &str) -> Option<PathBuf> {
+fn assemble(test: &str, tag: &str, cpu: &str, asm: &str) -> Option<PathBuf> {
     let s = dir(test).join(format!("{tag}-{}.s", std::process::id()));
     let obj = s.with_extension("o");
     std::fs::write(&s, asm).unwrap();
     toolchain::run_or_skip(
         Command::new("arm-none-eabi-gcc")
-            .args(["-mcpu=cortex-m0", "-mthumb", "-c", "-o"])
+            .arg(format!("-mcpu={cpu}"))
+            .args(["-mthumb", "-c", "-o"])
             .arg(&obj)
             .arg(&s),
         "arm-none-eabi-gcc",
@@ -322,7 +323,7 @@ fn check(obj: &Path, src: &Path, work: u64) -> Status {
 
 #[test]
 fn the_unrolled_fill_is_proved_at_every_budget() {
-    let Some(obj) = assemble("proved", "paint", PAINT_S) else {
+    let Some(obj) = assemble("proved", "paint", "cortex-m0", PAINT_S) else {
         return;
     };
     let src = source("proved");
@@ -341,7 +342,7 @@ fn mutants_of_the_unrolled_fill_are_not_proved_at_either_budget() {
     let src = source("mutants");
     let mut bad = Vec::new();
     for (k, &(what, changes)) in MUTANTS.iter().enumerate() {
-        let Some(obj) = assemble("mutants", &format!("paint-m{k}"), &mutated(changes)) else {
+        let Some(obj) = assemble("mutants", &format!("paint-m{k}"), "cortex-m0", &mutated(changes)) else {
             return;
         };
         // (the budget the proof was found with and the one it was lost with)
@@ -353,4 +354,50 @@ fn mutants_of_the_unrolled_fill_are_not_proved_at_either_budget() {
         }
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// In #311 a sample took just one arm of the last loop's branch. Pairing
+/// that arm with the machine loop head left another cycle uncut. Plans
+/// for a single loop then spent the larger budget unrolling the others.
+/// The assembly is GCC 16.2.1's for Cortex-M3 with -mthumb -Os -ffreestanding.
+#[test]
+fn draw_cuts_all_three_loops_at_both_work_limits() {
+    let asm = include_str!("corpus/draw/draw.s");
+    let Some(obj) = assemble("draw", "draw", "cortex-m3", asm) else {
+        return;
+    };
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/draw/draw.c");
+    let image = cverif::inputs::load(&std::fs::read(obj).unwrap(), 0, &[], &[], None).unwrap();
+    let prog = cverif::c::parse_files(&[src], &cverif::c::Options::for_image(&image)).unwrap();
+    let mut opts = Options::default();
+    opts.jobs = 1;
+    opts.merge_only = true;
+    opts.joins = false;
+    opts.limits.max_depth = 10;
+    for (work, steps) in [(24_000, 20_000), (2_400_000, 20_000), (2_400_000, 120)] {
+        opts.work_limit = work;
+        opts.limits.max_steps = steps;
+        let r = verify(&prog, &image, &opts);
+        let f = r.funcs.iter().find(|f| f.name == "draw").unwrap();
+        assert_eq!(f.status, Status::Proved, "work {work}, steps {steps}");
+        assert!(f.unconditional && f.assumes.is_empty() && f.modulo.is_empty());
+        assert_eq!((f.paths, f.undefined_paths), (13, 0));
+        assert_eq!(r.bin, (140, 140));
+        // A deterministic cost bound in place of the reporter's five-second timeout.
+        assert!(f.work < 24_000, "work {work}, steps {steps}: spent {}", f.work);
+    }
+
+    // Break the wraparound in the last loop, on the arm the sample missed.
+    let mutant = asm.replace("moveq\tr4, r7", "moveq\tr4, r8");
+    let obj = assemble("draw", "mutant", "cortex-m3", &mutant).unwrap();
+    let image = cverif::inputs::load(&std::fs::read(obj).unwrap(), 0, &[], &[], None).unwrap();
+    opts.work_limit = 24_000;
+    opts.limits.max_steps = 20_000;
+    let r = verify(&prog, &image, &opts);
+    let f = r.funcs.iter().find(|f| f.name == "draw").unwrap();
+    assert!(
+        matches!(&f.status, Status::Mismatch(s) if s.contains("render")),
+        "{:?}",
+        f.status
+    );
 }
