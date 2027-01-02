@@ -2358,6 +2358,15 @@ impl Solver {
                     l, self.vardata[v].level
                 ));
             }
+            // A failed backjump may have unassigned the suffix already.
+            // Check for a missing reason here, before reaching that suffix
+            // and mistaking a cleared assignment for the original error.
+            if level != 0 && self.trail_lim[level - 1] != i && self.vardata[v].reason == NO_REF {
+                return Some(format!(
+                    "trail literal {l:?} at {i} has no reason inside level {level} (starts at {})",
+                    self.trail_lim[level - 1]
+                ));
+            }
         }
         if self.trail_lim.last().is_some_and(|&l| l > self.trail.len()) {
             return Some("a decision level starts past the end of the trail".into());
@@ -2374,15 +2383,6 @@ impl Solver {
             let v = l.var() as usize;
             let r = self.vardata[v].reason;
             if r == NO_REF {
-                // Only the first assignment of a nonzero level is a
-                // decision. Level zero deliberately drops every reason.
-                let level = self.vardata[v].level as usize;
-                if level != 0 && self.trail_lim[level - 1] != i {
-                    return Some(format!(
-                        "trail literal {l:?} at {i} has no reason inside level {level} (starts at {})",
-                        self.trail_lim[level - 1]
-                    ));
-                }
                 continue;
             }
             let c = r as usize;
@@ -4371,6 +4371,26 @@ mod tests {
             s.vardata[2].reason = NO_REF;
             let msg = fail(&mut || s.cancel_until(0));
             assert!(msg.contains("at 2 has no reason inside level 2"), "{msg}");
+
+            // A reason can also be missing below the last assignment.
+            // The higher level will already be unassigned when the
+            // backjump finds it. Report the missing reason itself.
+            let mut s = Solver::new();
+            if logged {
+                s.enable_proof();
+            }
+            s.add_clause(&[neg(0), pos(1)]);
+            s.add_clause(&[neg(2), pos(3)]);
+            for choice in [pos(0), pos(2)] {
+                s.trail_lim.push(s.trail.len());
+                s.enqueue(choice, NO_REF);
+                assert_eq!(s.propagate(), NO_REF);
+            }
+            assert_eq!(s.trail, [pos(0), pos(1), pos(2), pos(3)]);
+            assert_eq!(s.state_error(true), None);
+            s.vardata[1].reason = NO_REF;
+            let msg = fail(&mut || s.cancel_until(0));
+            assert!(msg.contains("at 1 has no reason inside level 1"), "{msg}");
 
             for cut in [0, 2, 4] {
                 let (mut s, _) = conflict();
