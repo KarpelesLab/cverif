@@ -1349,6 +1349,13 @@ The ` @ address` suffix distinguishes the copies in the report. Inspection
 with `--discover` or `--dump-binary` alone performs no verification, so
 `--only` requires source inputs or `--compare`.
 
+Selecting a caller together with all its callees can avoid trials of
+unrelated duplicate symbols. This works when the selection forms an
+isolated group of uniquely named functions and the source and binary
+agree on their direct calls. Indirect calls, function addresses and
+aliases can require the usual trials, visible in `--progress` as
+`"phase":"resolve"`.
+
 An unavailable function or a typo in any `--only` argument makes the selection
 [incomplete](output.md#exit-status). For example, `--only next_count --only next_cout`
 still verifies `next_count` and identifies the missing `next_cout`. A selected

@@ -958,6 +958,7 @@ lib	verify::tests::leaf_registers_independent_of_incoming_stack_words	0.0
 lib	verify::tests::library_code_fallback_respects_both_deadlines	0.1
 lib	verify::tests::later_queue_keeps_the_result_lock_free_during_verification	0.0
 lib	verify::tests::one_pool_makes_the_checks_and_the_other_functions	0.1
+lib	verify::tests::only_direct_calls_require_an_isolated_group	0.0
 lib	verify::tests::only_leaves_leave_unrelated_candidates_untried	0.0
 lib	verify::tests::other_functions_take_the_workers_the_first_part_leaves_idle	0.0
 lib	verify::tests::runtime_proofs_start_before_application_work	0.0
@@ -1205,6 +1206,7 @@ nlr	protected_loops_register_pointer_with_a_large_budget	4.9
 nlr	scan_back_from_the_end	54.2
 nlr	volatile_pointer_local	4.9
 only	assembly_selects_the_entry_including_its_aliases_and_copies	0.1
+only	closed_direct_calls_skip_unrelated_symbol_trials	0.1
 only	compare_checks_every_requested_name	0.1
 only	empty_partial_and_cached_selections	0.1
 only	named_definitions_and_aliases_must_have_code	0.1

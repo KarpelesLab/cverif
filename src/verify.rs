@@ -21662,7 +21662,7 @@ fn resolve_ambiguous(
 ) -> HashMap<u32, Vec<u32>> {
     // Leave the candidates unbound. Source coverage still needs to know
     // that these definitions may have code in the image (#282).
-    if !env.ambiguous.is_empty() && only_independent_leaves(prog, image, env, opts) {
+    if !env.ambiguous.is_empty() && only_closed_calls(prog, image, env, opts) {
         return HashMap::new();
     }
     let pending = std::mem::take(&mut env.ambiguous);
@@ -21811,10 +21811,10 @@ fn resolve_ambiguous(
 }
 
 /// Can the requested comparisons proceed without trying any of the
-/// ambiguous definitions? Check both sides: an apparent source leaf
-/// may call an outlined helper in the binary. An unrecognised transfer
+/// ambiguous definitions? Require the same direct callees in source and
+/// binary, all uniquely selected (#282, #315). An unrecognised transfer
 /// or a selection through an alias keeps the usual trials.
-fn only_independent_leaves(prog: &Program, image: &Image, env: &CEnv, opts: &Options) -> bool {
+fn only_closed_calls(prog: &Program, image: &Image, env: &CEnv, opts: &Options) -> bool {
     use crate::c::ast::{EK, SymRef};
     if opts.only.is_empty()
         || opts.ct_spec.is_some()
@@ -21833,6 +21833,7 @@ fn only_independent_leaves(prog: &Program, image: &Image, env: &CEnv, opts: &Opt
     {
         return false;
     }
+    let mut selected = BTreeMap::new();
     for name in &opts.only {
         let mut named = prog.funcs.iter().enumerate().filter(|(_, f)| *f.name == **name);
         let Some((fid, f)) = named.next() else { return false };
@@ -21851,16 +21852,52 @@ fn only_independent_leaves(prog: &Program, image: &Image, env: &CEnv, opts: &Opt
             || sym.name != *name
             || symbols.next().is_some()
             || env.ambiguous.iter().any(|(_, candidates)| candidates.contains(&addr))
-            || !binary_callees(image, &env.veneers, Code::of(image, sym)).is_some_and(|calls| calls.is_empty())
         {
             return false;
         }
+        selected.insert(fid as u32, (body, sym));
+    }
+    let mut has_calls = false;
+    for &(body, sym) in selected.values() {
+        let mut calls = BTreeSet::new();
         let mut exprs: Vec<_> = body.exprs().collect();
         while let Some(e) = exprs.pop() {
-            if matches!(e.kind, EK::Call(..) | EK::Func(_) | EK::Asm(_) | EK::AsmBlock(_)) {
-                return false;
+            match &e.kind {
+                EK::Call(callee, args) => {
+                    let EK::Addr(f) = &callee.kind else { return false };
+                    let EK::Func(id) = f.kind else { return false };
+                    let Some((_, target)) = selected.get(&id) else {
+                        return false;
+                    };
+                    calls.insert(target.addr);
+                    exprs.extend(args);
+                }
+                // A function address anywhere else, including in an argument.
+                EK::Func(_) | EK::LabelAddr(_) | EK::Asm(_) | EK::AsmBlock(_) => return false,
+                _ => exprs.extend(e.children()),
             }
-            exprs.extend(e.children());
+        }
+        has_calls |= !calls.is_empty();
+        if binary_callees(image, &env.veneers, Code::of(image, sym)) != Some(calls) {
+            return false;
+        }
+    }
+    if has_calls {
+        // A private callee can be verified again through its callers.
+        // Leaving an outside caller unbound could omit it from that
+        // check. Keep the direct call group isolated in the source.
+        for (fid, f) in prog.funcs.iter().enumerate() {
+            if selected.contains_key(&(fid as u32)) {
+                continue;
+            }
+            let Some(body) = &f.body else { continue };
+            let mut exprs: Vec<_> = body.exprs().collect();
+            while let Some(e) = exprs.pop() {
+                if matches!(e.kind, EK::Func(id) if selected.contains_key(&id)) {
+                    return false;
+                }
+                exprs.extend(e.children());
+            }
         }
     }
     true
@@ -25967,6 +26004,45 @@ mod tests {
             "{:?}",
             caller.modulo
         );
+    }
+
+    #[test]
+    fn only_direct_calls_require_an_isolated_group() {
+        use super::{CEnv, Image, Options, only_closed_calls};
+        let opts = Options {
+            only: vec!["outer".into(), "increment".into()],
+            ..Options::default()
+        };
+        let direct = [0xf7ff, 0xfffb]; // bl increment
+        let closed = |call: &str, other: &str, symbols: &str, [a, b]: [u16; 2]| {
+            let code = [
+                0x3001u16, 0x4770, 0xb508, a, b, 0x3007, 0xbd08, 0x3801, 0x4770, 0x3801, 0x4770,
+            ];
+            let bytes: Vec<_> = code.into_iter().flat_map(u16::to_le_bytes).collect();
+            let names = format!("1000 4 t increment\n1004 a T outer\n100e 4 T extra\n1012 4 T extra\n{symbols}");
+            let image = Image::from_raw(&bytes, 0x1000, &names).unwrap();
+            let src = format!(
+                "static unsigned increment(unsigned x) {{return x+1;}}
+                 unsigned extra(unsigned x) {{return {other};}}
+                 unsigned outer(unsigned x) {{return {call}+7;}}"
+            );
+            let prog = crate::c::parse_text("group.c", &src, &Default::default()).unwrap();
+            let env = CEnv::new(&prog, &image);
+            assert!(!env.ambiguous.is_empty());
+            only_closed_calls(&prog, &image, &env, &opts)
+        };
+        let call = "increment(x)";
+        assert!(closed(call, "x-1", "", direct));
+        // A private function's other caller must still be resolved.
+        assert!(!closed(call, "increment(x)-2", "", direct));
+        assert!(!closed(call, "x-1", "1000 4 T alias\n", direct));
+        assert!(!closed(call, "x-1", "100e 4 t increment\n", direct));
+        assert!(!closed(call, "x-1", "", [0xf000, 0xf802])); // bl extra
+        assert!(!closed(call, "x-1", "", [0x4798, 0xbf00])); // blx r3; nop
+        // The call's arguments must be checked too.
+        assert!(!closed("increment(extra(x))", "x-1", "", direct));
+        assert!(!closed("increment((unsigned)&increment)", "x-1", "", direct));
+        assert!(!closed("increment(((unsigned (*)(unsigned))x)(x))", "x-1", "", direct));
     }
 
     #[test]

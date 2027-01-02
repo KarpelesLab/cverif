@@ -83,6 +83,56 @@ fn empty_partial_and_cached_selections() {
     assert!(json.contains(r#""verdict": "mismatch""#), "{json}");
 }
 
+/// #315: GCC's Cortex-M3 code for increment and outer, with two
+/// unrelated copies of decrement. No cross compiler needed.
+#[test]
+fn closed_direct_calls_skip_unrelated_symbol_trials() {
+    let code = [
+        0x3001u16, 0x4770, // adds r0,#1; bx lr
+        0xb508, 0xf7ff, 0xfffb, 0x3007, 0xbd08, // push; bl increment; adds r0,#7; pop
+        0x3801, 0x4770, 0x3801, 0x4770, // subs r0,#1; bx lr (twice)
+    ];
+    let bytes: Vec<_> = code.into_iter().flat_map(u16::to_le_bytes).collect();
+    let dir = fixture(
+        "closed",
+        &bytes,
+        "1000 4 T increment\n1004 a T outer\n100e 4 T decrement\n1012 4 T decrement\n",
+    );
+    fs::write(
+        dir.join("demo.c"),
+        "unsigned increment(unsigned x) {return x+1;}\nunsigned outer(unsigned x) {return increment(x)+7;}\n",
+    )
+    .unwrap();
+    fs::write(dir.join("extra.c"), "unsigned decrement(unsigned x) {return x-1;}\n").unwrap();
+    let pair = ["outer", "increment"];
+    let (_, clean) = run(&dir, &["demo.c"], &pair, 0, "");
+    let coverage = |json: &str| {
+        json.split_once(r#""binary_coverage": {"#)
+            .unwrap()
+            .1
+            .split_once("\n  }")
+            .unwrap()
+            .0
+            .to_owned()
+    };
+    for (log, selection, trials) in [
+        ("pair", &pair[..], 0),
+        ("leaf", &pair[1..], 0),
+        ("caller", &pair[..1], 2),
+    ] {
+        let (_, json) = run(&dir, &["demo.c", "extra.c", "--progress", log], selection, 0, "");
+        let progress = fs::read_to_string(dir.join(log)).unwrap();
+        let resolved = progress.lines().filter(|l| l.contains(r#""phase":"resolve""#)).count();
+        assert_eq!(resolved, 2 * trials, "{progress}");
+        if selection == pair {
+            assert_eq!(json.matches(r#""unconditional":true"#).count(), 2, "{json}");
+            assert!(json.contains(r#""source_no_code": []"#), "{json}");
+            assert_eq!(coverage(&json), coverage(&clean));
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn full_coverage_can_leave_a_library_call_unproved() {
     // Both callers branch to strlen, which returns zero.
