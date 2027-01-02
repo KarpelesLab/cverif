@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.14](https://github.com/KarpelesLab/cverif/compare/v0.2.13...v0.2.14) - 2027-01-02
+
+### Added
+
+- *(progress)* log early runtime jobs on their workers ([#267](https://github.com/KarpelesLab/cverif/pull/267))
+- *(progress)* show how much of a worker’s job it spent waiting ([#267](https://github.com/KarpelesLab/cverif/pull/267))
+- *(verify)* apply and report budgets for selected source functions ([#312](https://github.com/KarpelesLab/cverif/pull/312))
+- *(cli)* parse and document per-function search limits ([#312](https://github.com/KarpelesLab/cverif/pull/312))
+- *(verify)* define per-function search budgets ([#312](https://github.com/KarpelesLab/cverif/pull/312))
+
+### Fixed
+
+- *(sat)* validate binary watches before using an implication or conflict ([#254](https://github.com/KarpelesLab/cverif/pull/254))
+- *(verify)* retain ambiguous callers when selecting a private leaf
+- *(verify)* execute linked 64-bit shift helpers with supplied source ([#314](https://github.com/KarpelesLab/cverif/pull/314))
+- *(sat)* stop before moving a watch on a deleted long clause ([#254](https://github.com/KarpelesLab/cverif/pull/254))
+- *(sat)* diagnose missing reasons before inspecting a cleared suffix ([#287](https://github.com/KarpelesLab/cverif/pull/287))
+- *(inputs)* keep full Rust export names when selecting source budgets
+- *(report)* preserve exact seconds in per-function limits ([#312](https://github.com/KarpelesLab/cverif/pull/312))
+- *(verify)* try cuts covering every cycle of consecutive loops
+
+### Performance
+
+- *(verify)* skip unrelated symbol trials for closed direct calls
+- *(verify)* free unused check slots when planning stops ([#267](https://github.com/KarpelesLab/cverif/pull/267))
+
+### Testing
+
+- *(verify)* check supplied shifts independently of their C definition
+- *(progress)* check waiting time on the assigned runtime worker ([#267](https://github.com/KarpelesLab/cverif/pull/267))
+- *(verify)* check per-function time shares and full retries ([#312](https://github.com/KarpelesLab/cverif/pull/312))
+- *(cli)* cover per-function search, cache reuse and selector errors ([#312](https://github.com/KarpelesLab/cverif/pull/312))
+
 ## [0.2.13](https://github.com/KarpelesLab/cverif/compare/v0.2.12...v0.2.13) - 2027-01-01
 
 ### Added
