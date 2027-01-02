@@ -26,10 +26,24 @@ pub(crate) mod qualify;
 mod recursion;
 use ct_hooks::{ct_event, ct_helper};
 
+/// Search budgets for one source definition. Each omitted field inherits
+/// the corresponding global option. Run deadlines and memory stay shared.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct FunctionLimits {
+    pub max_steps: Option<u64>,
+    pub max_depth: Option<usize>,
+    pub max_paths: Option<usize>,
+    pub work_limit: Option<u64>,
+    pub time_limit: Option<Duration>,
+}
+
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Options {
     pub limits: Limits,
+    /// Overrides keyed by exact source function name.
+    pub function_limits: std::sync::Arc<BTreeMap<String, FunctionLimits>>,
     /// (Set by the verifier.)  The function is compared with a clone that is not handed
     /// this parameter: see `bind_clones`.
     pub dropped: Option<u32>,
@@ -521,6 +535,7 @@ impl Default for Options {
     fn default() -> Self {
         Options {
             limits: Limits::default(),
+            function_limits: Default::default(),
             dropped: None,
             at: None,
             only: Vec::new(),
