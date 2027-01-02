@@ -438,6 +438,23 @@ fn a_function_its_share_of_the_run_cut_short_is_verified_once_more() {
     let differs = run(&image, &other, &args, &[("CVERIF_TEST_SHARE_MS", "0")]);
     assert!(differs.line("quick").starts_with("MISMATCH"), "{}", differs.out);
     assert!(differs.line("other").starts_with("PROVED"), "{}", differs.out);
+    // Specialize before giving the worker its share, then give it the
+    // function's own allowance again for the retry (#312).
+    let mut limited = args.to_vec();
+    limited.extend(["--function-limits", "quick:time-limit=45"]);
+    let retried = run(&image, &source, &limited, &[("CVERIF_TEST_SHARE_MS", "0")]);
+    assert_eq!(retried.said(), plain.said());
+    let text = std::fs::read_to_string(&log).unwrap();
+    for (name, seconds) in [("quick", 45), ("other", 600)] {
+        let results = done(&text, name);
+        assert_eq!(results.len(), 2, "{text}");
+        assert!(
+            results[0].contains(&format!("of the {seconds} s of --time-limit")),
+            "{text}"
+        );
+        assert!(results[1].contains("\"status\":\"proved\""), "{text}");
+        assert!(retried.entry(name).contains(&format!("\"time_limit\":{seconds}")));
+    }
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -552,6 +569,19 @@ fn a_check_its_share_of_the_run_cut_short_is_made_again_with_the_function_s_limi
     );
     let shared = run(&image, &source, &args, &[("CVERIF_CT_SHARE_MS", "0")]);
     assert_eq!(shared.said(), plain.said(), "{}\n{}", shared.out, shared.err);
+    // A callee's own time budget also applies in the later rounds (#312).
+    let mut limited = args.to_vec();
+    limited.extend(["--function-limits", "h_fold:time-limit=45"]);
+    let cut = run(
+        &image,
+        &source,
+        &limited,
+        &[("CVERIF_CT_SHARE_MS", "0"), ("CVERIF_CT_CUT_AFTER", "1")],
+    );
+    let helper = cut.entry("h_fold");
+    assert!(helper.contains("of the 45 s of --time-limit"), "{helper}");
+    let retried = run(&image, &source, &limited, &[("CVERIF_CT_SHARE_MS", "0")]);
+    assert_eq!(retried.said(), plain.said());
     let _ = std::fs::remove_dir_all(&d);
 }
 
