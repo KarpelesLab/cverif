@@ -361,6 +361,10 @@ fn phase_timings_include_early_runtime_checks() {
                 "abs" => {
                     assert_eq!(addr, 0x10004.to_string());
                     abs.push(line.elapsed());
+                    if line.event() == "done" {
+                        let waited: u64 = line.get("wait_ms").unwrap().parse().unwrap();
+                        assert!(waited >= 80 && waited <= abs[1] - abs[0], "{text}");
+                    }
                     true
                 }
                 "labs" => {
