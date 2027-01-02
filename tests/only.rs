@@ -133,6 +133,51 @@ fn closed_direct_calls_skip_unrelated_symbol_trials() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// The compiler dropped helper's first argument, so its proof has to
+/// cover each caller. One caller has two undecidable candidate addresses.
+#[test]
+fn private_leaf_keeps_ambiguous_callers() {
+    let code = [
+        0x3001u16, 0x4770, // adds r0,#1; bx lr
+        0xb508, 0xf7ff, 0xfffb, 0xbd08, // push; bl helper; pop
+        0xffff, 0xffff, 0xffff, 0xffff, // two unsupported instructions
+    ];
+    let bytes: Vec<_> = code.into_iter().flat_map(u16::to_le_bytes).collect();
+    let dir = fixture(
+        "private-leaf",
+        &bytes,
+        "1000 4 t helper\n1004 8 T caller\n100c 4 T extra\n1010 4 T extra\n",
+    );
+    let source = |other: &str| {
+        fs::write(
+            dir.join("app.c"),
+            format!(
+                "static unsigned helper(unsigned ignore, unsigned x) {{(void)ignore; return x+1;}}
+                 unsigned caller(unsigned x) {{return helper(7,x);}}
+                 unsigned extra(unsigned x) {{return {other};}}"
+            ),
+        )
+        .unwrap();
+    };
+    source("helper(8,x)");
+    let pair = ["helper", "caller"];
+    for selection in [&pair[..1], &pair[..], &[]] {
+        let (_, json) = run(&dir, &["app.c"], selection, 0, "");
+        let helper = json.lines().find(|l| l.contains(r#""name":"helper""#)).unwrap();
+        assert!(helper.contains(r#""status":"inconclusive""#), "{json}");
+        assert!(helper.contains("caller, extra"), "{json}");
+    }
+    // Without the outside call the pair is closed. The helper now
+    // proves through caller alone and extra needs no trials.
+    source("x");
+    let (_, json) = run(&dir, &["app.c", "--progress", "closed.log"], &pair, 0, "");
+    assert_eq!(json.matches(r#""unconditional":true"#).count(), 2, "{json}");
+    let log = fs::read_to_string(dir.join("closed.log")).unwrap();
+    assert!(log.contains(r#""phase":"caller""#), "{log}");
+    assert!(!log.contains(r#""phase":"resolve""#), "{log}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn full_coverage_can_leave_a_library_call_unproved() {
     // Both callers branch to strlen, which returns zero.

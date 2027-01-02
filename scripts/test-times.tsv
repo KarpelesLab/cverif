@@ -1210,6 +1210,7 @@ only	closed_direct_calls_skip_unrelated_symbol_trials	0.1
 only	compare_checks_every_requested_name	0.1
 only	empty_partial_and_cached_selections	0.1
 only	named_definitions_and_aliases_must_have_code	0.1
+only	private_leaf_keeps_ambiguous_callers	0.1
 only	requested_library_routines_count_in_both_queues	0.1
 only	rust_selects_the_source_path_or_exported_name	0.1
 only	source_free_inspection_does_not_ignore_only	0.1

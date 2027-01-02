@@ -21853,6 +21853,7 @@ fn only_closed_calls(prog: &Program, image: &Image, env: &CEnv, opts: &Options) 
     {
         return false;
     }
+    let mut check_callers = false;
     let mut selected = BTreeMap::new();
     for name in &opts.only {
         let mut named = prog.funcs.iter().enumerate().filter(|(_, f)| *f.name == **name);
@@ -21875,9 +21876,11 @@ fn only_closed_calls(prog: &Program, image: &Image, env: &CEnv, opts: &Options) 
         {
             return false;
         }
+        // Even a leaf can need its callers for a private calling
+        // convention. An exported leaf needs only its own code.
+        check_callers |= !sym.global && (f.is_static || prog.rust.contains_key(&(fid as u32)));
         selected.insert(fid as u32, (body, sym));
     }
-    let mut has_calls = false;
     for &(body, sym) in selected.values() {
         let mut calls = BTreeSet::new();
         let mut exprs: Vec<_> = body.exprs().collect();
@@ -21897,15 +21900,14 @@ fn only_closed_calls(prog: &Program, image: &Image, env: &CEnv, opts: &Options) 
                 _ => exprs.extend(e.children()),
             }
         }
-        has_calls |= !calls.is_empty();
+        check_callers |= !calls.is_empty();
         if binary_callees(image, &env.veneers, Code::of(image, sym)) != Some(calls) {
             return false;
         }
     }
-    if has_calls {
-        // A private callee can be verified again through its callers.
-        // Leaving an outside caller unbound could omit it from that
-        // check. Keep the direct call group isolated in the source.
+    if check_callers {
+        // Leaving an outside caller unbound could omit it from the
+        // checks in private_conventions. Keep this group isolated.
         for (fid, f) in prog.funcs.iter().enumerate() {
             if selected.contains_key(&(fid as u32)) {
                 continue;
