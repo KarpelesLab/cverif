@@ -178,6 +178,23 @@ pub fn object_coverage(r: &Report, image: &Image) -> Vec<(String, usize, usize)>
     out
 }
 
+// Preserve integral CLI values even above 2^53 seconds, and any
+// fractional part supplied through the library API.
+fn json_seconds(time: std::time::Duration) -> String {
+    let mut seconds = time.as_secs().to_string();
+    if time.subsec_nanos() != 0 {
+        let _ = write!(seconds, ".{:09}", time.subsec_nanos());
+    }
+    seconds
+}
+
+#[test]
+fn time_limits_keep_their_precision() {
+    use std::time::Duration;
+    assert_eq!(json_seconds(Duration::from_secs((1 << 53) + 1)), "9007199254740993");
+    assert_eq!(json_seconds(Duration::new(7, 3)), "7.000000003");
+}
+
 fn json_str(s: &str) -> String {
     let mut o = String::with_capacity(s.len() + 2);
     o.push('"');
@@ -423,7 +440,7 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
                 limits.max_depth,
                 limits.max_paths,
                 limits.work_limit,
-                limits.time_limit.as_secs_f64()
+                json_seconds(limits.time_limit)
             );
         }
         if f.cached {
