@@ -160,6 +160,7 @@ impl Progress {
         if self.on() {
             // (What the `done` line says the function held is of this thread from here.)
             crate::mem::most_from_here();
+            crate::timing::take_blocked_time();
             let text = format!(
                 "{{\"event\":\"start\",\"name\":{},\"address\":{addr}{}{}{}",
                 crate::explain::json_str(name),
@@ -298,7 +299,14 @@ impl Phase {
 /// in its log (#256).  Nothing where no worker verified it; 0 where the process does not
 /// count its allocations (another allocator than `mem::Reserve`).
 fn held(worker: Option<&str>) -> String {
-    worker.map_or_else(String::new, |_| format!(",\"held\":{}", crate::mem::most_held()))
+    use std::fmt::Write as _;
+    let Some(_) = worker else { return String::new() };
+    let mut fields = format!(",\"held\":{}", crate::mem::most_held());
+    let waited = crate::timing::take_blocked_time().as_millis();
+    if waited > 0 {
+        write!(fields, ",\"wait_ms\":{waited}").unwrap();
+    }
+    fields
 }
 
 /// Memory can limit concurrency well before the watch marks the run

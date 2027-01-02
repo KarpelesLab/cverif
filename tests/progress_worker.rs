@@ -177,6 +177,12 @@ fn workers(round: &[Line], jobs: usize) -> HashMap<(String, String), Option<Stri
             }
             "done" => {
                 let fields = ["event", "name", "address", "status", "detail", "work", "ms", "cached"];
+                let own = if let Some(wait) = line.get("wait_ms") {
+                    assert!(line.worker().is_some() && wait.parse::<u64>().unwrap() > 0);
+                    own.strip_suffix(&["wait_ms"]).unwrap()
+                } else {
+                    own
+                };
                 // (Then the most memory its verification held, in bytes, where a worker
                 // verified it, and only there.)
                 let own = match own.split_last() {

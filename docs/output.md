@@ -197,6 +197,14 @@ It can exclude time waiting for memory. Lines without a worker can repeat
 the time of an earlier check. Summing `ms` can therefore misstate how
 long workers were busy.
 
+A worker's `done` line includes `wait_ms` when the job spent at least one
+millisecond in a tracked wait. These waits include waiting for memory, a
+second turn under memory pressure, or a proof another worker is making.
+Each wait shorter than a millisecond is ignored. The field excludes work
+discarded before a retry. It measures part of the interval between `start`
+and `done`, so do not add it to that interval. Time outside these waits
+can include scheduling delays and other work on the worker.
+
 To count function results, select `done` events **without** a `phase` field.
 Lines with a `phase` track additional work, including symbol resolution and
 constant-time checks.

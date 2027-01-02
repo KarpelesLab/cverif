@@ -14170,6 +14170,8 @@ const THREAD_LOCALS: &[(&str, &str, &str)] = &[
     // which is as long as a thread started to verify runs.)
     ("stack.rs", "STACK", "scope"),
     ("sym.rs", "ON", "fixed"),
+    // The progress log clears the wait count at each job's start.
+    ("timing.rs", "BLOCKED_TIME", "attempt"),
     // (A function's clock: started and ended by `timing::function_clock`.)
     ("timing.rs", "CLOCK", "scope"),
     // (Put back, with what struck meanwhile, by `timing::clocked`; nothing reads it

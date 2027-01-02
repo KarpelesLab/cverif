@@ -264,7 +264,25 @@ fn a_wait_before_a_function_starts_is_not_taken_from_its_time_limit() {
     };
     let waited = [("CVERIF_TEST_ADMIT_WAIT", "quick:2500"), ("CVERIF_TIMING", "1")];
     let plain = run(&image, &source, &["--time-limit", "2"], &[]);
-    let held = run(&image, &source, &["--time-limit", "2"], &waited);
+    let log = d.join("progress");
+    let held = run(
+        &image,
+        &source,
+        &["--time-limit", "2", "--progress", log.to_str().unwrap()],
+        &waited,
+    );
+    let text = std::fs::read_to_string(log).unwrap();
+    let result = done(&text, "quick");
+    let wait: u64 = result[0]
+        .split_once("\"wait_ms\":")
+        .unwrap()
+        .1
+        .split(',')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(wait >= 2500, "{text}");
     assert!(plain.line("quick").starts_with("PROVED"), "{}", plain.out);
     assert_eq!(held.said(), plain.said(), "{}\n{}", held.out, held.err);
     assert!(

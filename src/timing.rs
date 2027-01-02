@@ -239,6 +239,9 @@ struct Clock {
 thread_local! {
     /// The clock of the function this thread verifies; none where it verifies none.
     static CLOCK: std::cell::Cell<Option<Clock>> = const { std::cell::Cell::new(None) };
+    // Actual waits since the last progress event on this worker. The
+    // function clock can end before the event and also credits discarded work.
+    static BLOCKED_TIME: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
 }
 
 /// The time limit of a function (`--time-limit`) counts the function's own work.  A thread
@@ -297,6 +300,7 @@ pub(crate) fn waiting<V>(wait: impl FnOnce() -> V) -> V {
     let v = wait();
     let time = start.elapsed();
     if time >= BLOCKED {
+        BLOCKED_TIME.with(|t| t.set(t.get().saturating_add(time)));
         add_waited(time);
     }
     v
@@ -304,6 +308,12 @@ pub(crate) fn waiting<V>(wait: impl FnOnce() -> V) -> V {
 
 /// The least time of a wait that blocked (see [`waiting`]).
 const BLOCKED: Duration = Duration::from_millis(1);
+
+/// Read and reset only the waits on this thread. Unlike the deadline
+/// adjustment, this excludes time credited back for retrying a proof.
+pub(crate) fn take_blocked_time() -> Duration {
+    BLOCKED_TIME.with(|t| t.replace(Duration::ZERO))
+}
 
 fn add_waited(time: Duration) {
     CLOCK.with(|c| {

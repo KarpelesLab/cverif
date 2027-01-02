@@ -332,7 +332,12 @@ fn well_formed(lines: &[Line], jobs: usize) -> BTreeMap<(String, bool), usize> {
                 let mut keys = vec!["event", "name", "address", "status", "detail", "work", "ms", "cached"];
                 keys.extend(["phase", "round"]);
                 keys.extend(ahead.then_some("ahead"));
-                keys.extend(["held", "elapsed_ms", "worker"]);
+                keys.push("held");
+                if line.get("wait_ms").is_some() {
+                    assert!(number("wait_ms") > 0);
+                    keys.push("wait_ms");
+                }
+                keys.extend(["elapsed_ms", "worker"]);
                 assert_eq!(line.keys(), keys, "{}", line.text);
                 let worker = line.get("worker").unwrap();
                 let start = at
