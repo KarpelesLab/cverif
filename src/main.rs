@@ -1264,6 +1264,9 @@ fn run(mut a: Args) -> Result<ExitCode, String> {
         Some(r) => r,
         None => cverif::verify::verify_with(&prog, &image, &a.opts, &preset),
     };
+    if !report.function_limit_errors.is_empty() {
+        return Err(report.function_limit_errors.join("\n"));
+    }
     // --dump adds implicit filters. Only explicit --only names are required.
     if a.opts.only.len() > explicit_only {
         report

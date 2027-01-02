@@ -97,6 +97,8 @@ pub struct Cache<'a> {
     env: &'a CEnv<'a>,
     /// Everything that is the same for all functions.
     base: Digest,
+    /// Only the selected entry's own overrides affect its search.
+    function_limits: std::sync::Arc<BTreeMap<String, crate::verify::FunctionLimits>>,
     /// The whole program, for functions that call through pointers.
     whole: String,
     /// Function symbols: start -> end.
@@ -317,6 +319,7 @@ impl<'a> Cache<'a> {
             image,
             env,
             base,
+            function_limits: opts.function_limits.clone(),
             whole: whole.hex(),
             funcs,
             reach: BTreeMap::new(),
@@ -473,6 +476,9 @@ impl<'a> Cache<'a> {
         let entry = self.env.func_addr[fid as usize]?;
         let mut d = self.base.clone();
         let p = self.prog;
+        if let Some(own) = self.function_limits.get(&*p.funcs[fid as usize].name) {
+            d.debug(own);
+        }
         // --- source closure ---
         // (Sets as bitmaps: the closure of a function of a large program is most of it.)
         let mut funcs = Bits::new(p.funcs.len());
@@ -1174,6 +1180,8 @@ fn parse(text: &str) -> Option<Entry> {
         widen_non_snan: false,
         source_calls: None,
         modular_attempt: None,
+        // The current run attaches the configured budgets after lookup.
+        limits: None,
         note: None,
         no_snan: false,
         constant_time: None,

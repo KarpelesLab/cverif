@@ -1970,7 +1970,7 @@ fn public_argument_checks(
             let spec = spec.with_callees(&HashMap::from([(name.clone(), need.clone())]));
             let with = Options {
                 ct_spec: Some(std::sync::Arc::new(spec)),
-                ..opts.clone()
+                ..opts.for_source(&name).into_owned()
             };
             let leaf = verify_function(prog, image, env, fid, &with).report;
             let f = &report.funcs[i];
@@ -4095,13 +4095,8 @@ fn ct_rounds(
         let known = kept.as_deref().and_then(|k| k.of(&inputs));
         // (With a deadline, each check has a share of the time left: see `check_limit`.)
         let left = (opts.deadline).map(|d| d.saturating_duration_since(Instant::now()));
-        let share = |slow: bool| match (left, test_share) {
-            (Some(_), Some(share)) => share.min(opts.time_limit),
-            _ => check_limit(left, opts.time_limit, slow),
-        };
         let with = Options {
             ct_spec: Some(cur.clone()),
-            time_limit: share(false),
             ..opts.clone()
         };
         let mut jobs: Vec<(u32, Option<u32>)> = again.iter().map(|&i| (fids[i], ats[i])).collect();
@@ -4139,12 +4134,15 @@ fn ct_rounds(
         // one is a share: not said of one that had the whole limit once, that one was its
         // own.)
         let limit_of = |job: &(u32, Option<u32>)| {
+            let own = opts.source_limits(&prog.funcs[job.0 as usize].name).time_limit;
             let limit = if whole.contains(job) && !slow.contains(job) {
-                opts.time_limit
+                own
+            } else if let (Some(_), Some(share)) = (left, test_share) {
+                share.min(own)
             } else {
-                share(slow.contains(job))
+                check_limit(left, own, slow.contains(job))
             };
-            let share_of = (limit < opts.time_limit && !whole.contains(job)).then_some(opts.time_limit);
+            let share_of = (limit < own && !whole.contains(job)).then_some(own);
             (limit, share_of)
         };
         // (The checks of this round that were given up for memory: see `cut_by_clock`.)

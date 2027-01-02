@@ -163,7 +163,7 @@ pub(super) fn make(run: &Run, order: &Order, stop: Option<&Arc<Stop>>, started: 
         time_limit: order.limit,
         share_of: order.share_of,
         ct_spec: Some(order.spec.clone()),
-        ..opts.clone()
+        ..opts.for_source(&prog.funcs[fid as usize].name).into_owned()
     };
     // (The check's start and end in the progress log, as they happen, with the thread that
     // makes it: which check a round waits for is in no other place.)

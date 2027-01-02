@@ -336,7 +336,7 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
         "ct-violation"
     } else if r.has_mismatch() {
         "mismatch"
-    } else if !r.unmatched_only.is_empty() {
+    } else if !r.unmatched_only.is_empty() || !r.function_limit_errors.is_empty() {
         "incomplete selection"
     } else {
         "no difference found"
@@ -349,6 +349,10 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
     );
     let missing: Vec<_> = r.unmatched_only.iter().map(|s| json_str(s)).collect();
     let _ = writeln!(o, "  \"unmatched_only\": [{}],", missing.join(", "));
+    if !r.function_limit_errors.is_empty() {
+        let errors: Vec<_> = r.function_limit_errors.iter().map(|s| json_str(s)).collect();
+        let _ = writeln!(o, "  \"function_limit_errors\": [{}],", errors.join(", "));
+    }
     if !r.constant_time_not_selected.is_empty() {
         let apart: Vec<_> = r.constant_time_not_selected.iter().map(|s| json_str(s)).collect();
         let _ = writeln!(o, "  \"constant_time_not_selected\": [{}],", apart.join(", "));
@@ -411,6 +415,17 @@ pub fn json(r: &Report, image: &Image, path: &str) -> String {
             f.undefined_paths,
             f.millis
         );
+        if let Some(limits) = &f.limits {
+            let _ = write!(
+                o,
+                ",\"limits\":{{\"max_steps\":{},\"max_depth\":{},\"max_paths\":{},\"work_limit\":{},\"time_limit\":{}}}",
+                limits.max_steps,
+                limits.max_depth,
+                limits.max_paths,
+                limits.work_limit,
+                limits.time_limit.as_secs_f64()
+            );
+        }
         if f.cached {
             let _ = write!(o, ",\"cached\":true");
         }

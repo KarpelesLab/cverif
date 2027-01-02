@@ -140,6 +140,9 @@ or no `--only` was given. A nonempty list gives the verdict `INCOMPLETE`
 violation takes precedence and retains its verdict and status 1. In either
 case, the report includes the results for the functions that matched.
 
+An unknown, ambiguous or unselected name in `--function-limits` is a usage
+error. The command exits with status 2 before writing a verification report.
+
 ## Coverage output
 
 Three optional files describe exactly what the proofs cover:
@@ -149,6 +152,22 @@ Three optional files describe exactly what the proofs cover:
 | `--lcov <file>` | LCOV tracefile | Source side, for `genhtml`, CI coverage services and editor plugins. A line is hit only when every statement and branch condition on it lies on a proved path; lines with several coverage points also get one branch record per point. |
 | `--drcov <file>` | drcov (version 2) | Binary side, for disassembler coverage plugins: one block per proved address range. |
 | `--json <file>` | cverif's own | Everything: per-function status and counterexample, source line ranges (`proved` / `partial` / `unproved`), binary address ranges (`proved` / `unproved` / `padding` / `set-aside`) with section, the function of the first byte and offsets, and the data comparison. |
+
+### Per-function search limits
+
+When you use [`--function-limits`](usage.md#speed-and-limits), the JSON
+entry for each selected source function includes its effective `limits`,
+including settings inherited from the global options. For example,
+
+```json
+{"max_steps":120,"max_depth":10,"max_paths":2000,"work_limit":2400000,"time_limit":5}
+```
+
+`time_limit` is in seconds. These are the configured budgets before the
+worker receives its share of the remaining run time. A run deadline or
+memory limit can still stop the search earlier. Cached results and additional
+copies of a function show the same limits as a fresh check of its definition.
+Without overrides the report omits this field.
 
 ### Progress log
 

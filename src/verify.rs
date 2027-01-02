@@ -38,6 +38,17 @@ pub struct FunctionLimits {
     pub time_limit: Option<Duration>,
 }
 
+/// The source function's own budgets, before any shorter run or queue deadline.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct EffectiveLimits {
+    pub max_steps: u64,
+    pub max_depth: usize,
+    pub max_paths: usize,
+    pub work_limit: u64,
+    pub time_limit: Duration,
+}
+
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct Options {
@@ -579,6 +590,39 @@ impl Default for Options {
 }
 
 impl Options {
+    /// Resolve a definition's budgets before dividing the remaining run time.
+    pub fn source_limits(&self, name: &str) -> EffectiveLimits {
+        let overrides = self.function_limits.get(name);
+        EffectiveLimits {
+            max_steps: overrides.and_then(|o| o.max_steps).unwrap_or(self.limits.max_steps),
+            max_depth: overrides.and_then(|o| o.max_depth).unwrap_or(self.limits.max_depth),
+            max_paths: overrides.and_then(|o| o.max_paths).unwrap_or(self.limits.max_paths),
+            work_limit: overrides.and_then(|o| o.work_limit).unwrap_or(self.work_limit),
+            time_limit: overrides.and_then(|o| o.time_limit).unwrap_or(self.time_limit),
+        }
+    }
+
+    // Only at entry to a source job. Inner attempts inherit the job's
+    // remaining budget. Discovery trials and library checks keep their own.
+    fn for_source(&self, name: &str) -> std::borrow::Cow<'_, Self> {
+        if !self.function_limits.contains_key(name) {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let own = self.source_limits(name);
+        std::borrow::Cow::Owned(Self {
+            limits: Limits {
+                max_steps: own.max_steps,
+                max_depth: own.max_depth,
+                max_paths: own.max_paths,
+                ..self.limits
+            },
+            work_limit: own.work_limit,
+            time_limit: own.time_limit,
+            function_limits: Default::default(),
+            ..self.clone()
+        })
+    }
+
     pub(crate) fn deadline_for(&self, start: Instant) -> Option<Instant> {
         self.deadline
             .into_iter()
@@ -647,6 +691,8 @@ impl Status {
 #[non_exhaustive]
 pub struct FuncReport {
     pub name: String,
+    /// Present for source jobs when the run has per-function overrides.
+    pub limits: Option<Box<EffectiveLimits>>,
     pub addr: u32,
     pub size: u32,
     pub status: Status,
@@ -804,6 +850,8 @@ pub struct Report {
     pub funcs: Vec<FuncReport>,
     /// Names in [`Options::only`] that selected no function, once each in request order.
     pub unmatched_only: Vec<String>,
+    /// Invalid per-function selectors. No results are returned in this case.
+    pub function_limit_errors: Vec<String>,
     /// The functions marked constant time that [`Options::only`] leaves out and that no
     /// check of the run reached, by name: the run says nothing of them.
     pub constant_time_not_selected: Vec<String>,
@@ -954,7 +1002,7 @@ impl Report {
     /// 0..=100: how much of the source and of the binary is accounted for by proofs.
     /// Zero if anything provably differs or the selection is incomplete.
     pub fn score(&self) -> f64 {
-        if self.has_mismatch() || !self.unmatched_only.is_empty() {
+        if self.has_mismatch() || !self.unmatched_only.is_empty() || !self.function_limit_errors.is_empty() {
             return 0.0;
         }
         50.0 * (self.src_coverage() + self.bin_coverage())
@@ -12480,6 +12528,7 @@ impl FuncReport {
             given_no_snan: false,
             widen_non_snan: false,
             source_calls: None,
+            limits: None,
             modular_attempt: None,
             note: None,
             no_snan: false,
@@ -14418,6 +14467,7 @@ fn guarded(
                     given_no_snan: false,
                     widen_non_snan: false,
                     source_calls: None,
+                    limits: None,
                     modular_attempt: None,
                     note: None,
                     no_snan: false,
@@ -15732,6 +15782,7 @@ fn verify_attempt(
             given_no_snan: false,
             widen_non_snan: false,
             source_calls: None,
+            limits: None,
             modular_attempt: None,
         },
         cov: BTreeSet::new(),
@@ -17858,7 +17909,7 @@ fn readings(
             progress: None,
             ..opts.clone()
         };
-        let other = verify_with(other_prog, image, &other_opts, &other_preset);
+        let other = verify_program_reading(other_prog, image, &other_opts, &other_preset, false);
         if let Some(what) = data {
             let other_data = differences(other_prog, &other);
             for key in first_data.symmetric_difference(&other_data) {
@@ -18303,7 +18354,7 @@ fn hosted_reading(env: &CEnv, image: &Image, opts: &Options, preset: &Preset, ou
         progress: None,
         ..opts.clone()
     };
-    let alt = verify_with(&other, image, &other_opts, preset);
+    let alt = verify_program_reading(&other, image, &other_opts, preset, false);
     for i in due {
         let o = &mut outs[i];
         let a = (alt.funcs.iter()).find(|f| f.name == o.report.name && f.addr == o.report.addr);
@@ -22487,7 +22538,22 @@ pub fn verify(prog: &Program, image: &Image, opts: &Options) -> Report {
 /// `Image::weak_cases`): the object as loaded has them all defined somewhere, and what its
 /// code does for a null address would never be compared.  Each result is the worst of them.
 pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Preset) -> Report {
-    let report = verify_placements(prog, image, opts, preset);
+    verify_program_reading(prog, image, opts, preset, true)
+}
+
+// Resolve user selectors once. Other placements and alternate readings
+// can check only a subset of the original definitions.
+fn verify_program_reading(
+    prog: &Program,
+    image: &Image,
+    opts: &Options,
+    preset: &Preset,
+    validate_limits: bool,
+) -> Report {
+    let report = verify_placements(prog, image, opts, preset, validate_limits);
+    if !report.function_limit_errors.is_empty() {
+        return report;
+    }
     // (A symbol no relocation applies makes cases where the source's function or object of
     // that symbol takes its address from the symbol table: `CEnv::null_funcs`.)
     let bound = |sym: &str| {
@@ -22499,15 +22565,18 @@ pub fn verify_with(prog: &Program, image: &Image, opts: &Options, preset: &Prese
         Err(e) => return unplaced(report, &e),
     };
     cases.iter().fold(report, |report, case| {
-        let other = verify_placements(prog, case, opts, preset);
+        let other = verify_placements(prog, case, opts, preset, false);
         weak_case(report, other, image, &case.weak_null)
     })
 }
 
 /// [`verify_with`] for one way the link resolves the object's undefined weak symbols: in
 /// the two placements of its sections.
-fn verify_placements(prog: &Program, image: &Image, opts: &Options, preset: &Preset) -> Report {
-    let first = verify_placed(prog, image, opts, preset);
+fn verify_placements(prog: &Program, image: &Image, opts: &Options, preset: &Preset, validate_limits: bool) -> Report {
+    let first = verify_placed(prog, image, opts, preset, validate_limits);
+    if !first.function_limit_errors.is_empty() {
+        return first;
+    }
     let Some(second) = image.relaid() else {
         return first;
     };
@@ -22519,7 +22588,7 @@ fn verify_placements(prog: &Program, image: &Image, opts: &Options, preset: &Pre
         funcs: preset.funcs.iter().map(|&(f, a)| (f, moved.there(a))).collect(),
         globals: preset.globals.iter().map(|&(g, a)| (g, moved.there(a))).collect(),
     };
-    let second = verify_placed(prog, &other, opts, &preset);
+    let second = verify_placed(prog, &other, opts, &preset, false);
     both_placements(first, second, &moved, image, ELSEWHERE)
 }
 
@@ -22871,7 +22940,7 @@ fn proof_rom(image: &Image, env: &CEnv) -> std::sync::Arc<crate::bv::SharedRom> 
     std::sync::Arc::new(crate::bv::SharedRom::new(regions))
 }
 
-fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset) -> Report {
+fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset, validate_limits: bool) -> Report {
     // A program whose units were all built without strict aliasing is held to no
     // type-based rule, whatever cverif was told (see `exec::effective_aliasing`).
     let unaliased;
@@ -23204,6 +23273,33 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         })
         .map(|(fid, _)| fid as u32)
         .collect();
+    if validate_limits && !opts.function_limits.is_empty() {
+        // Count source definitions, not declarations or machine copies.
+        // In particular, even a discarded file-local definition can make
+        // the same spelling in another translation unit ambiguous.
+        let mut definitions = HashMap::new();
+        for f in &prog.funcs {
+            if f.body.is_some() {
+                *definitions.entry(&*f.name).or_insert(0usize) += 1;
+            }
+        }
+        let selected: HashSet<_> = todo.iter().map(|&i| &*prog.funcs[i as usize].name).collect();
+        for name in opts.function_limits.keys() {
+            let n = definitions.get(name.as_str()).copied().unwrap_or(0);
+            let error = if n > 1 {
+                format!("ambiguous source function '{name}' ({n} definitions)")
+            } else if !selected.contains(name.as_str()) {
+                format!("unmatched name '{name}' (no selected source function with code)")
+            } else {
+                continue;
+            };
+            report.function_limit_errors.push(format!("--function-limits: {error}"));
+        }
+        if !report.function_limit_errors.is_empty() {
+            progress.end();
+            return report;
+        }
+    }
     // Results kept from earlier runs, where everything they can depend on is unchanged.
     // (Not when path summaries are asked for: those are not stored.)
     let cache = match &opts.cache {
@@ -23257,7 +23353,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         .and_then(|v| v.parse().ok())
         .map(Duration::from_millis);
     let again = std::sync::atomic::AtomicBool::new(false);
-    let share_until = |deadline: Option<Instant>| -> Option<Options> {
+    let share_until = |deadline: Option<Instant>, fopts: &Options| -> Option<Options> {
         use std::sync::atomic::Ordering::Relaxed;
         let deadline = deadline?;
         let threads = *workers.started.lock().unwrap();
@@ -23272,7 +23368,6 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             ..fopts.clone()
         })
     };
-    let fair_share = || share_until(*queue_end.lock().unwrap());
     // (A routine written in assembly: compared with its text, which costs nothing.)
     let assembly = |env: &CEnv, fid: u32| {
         let (Some(text), Some(addr)) = (&prog.funcs[fid as usize].asm, env.func_addr[fid as usize]) else {
@@ -23295,9 +23390,10 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         o
     };
     let run_one = |fid: u32| {
-        let shared = fair_share();
-        let fopts = shared.as_ref().unwrap_or(&fopts);
         let f = &prog.funcs[fid as usize];
+        let own = fopts.for_source(&f.name);
+        let shared = share_until(*queue_end.lock().unwrap(), &own);
+        let fopts = shared.as_ref().unwrap_or(&own);
         // (The function's start and end in the progress log, as they happen, with the worker
         // that verifies it.  A result the cache had is no worker's: looked for first.)
         let started = |worker: Option<&str>| {
@@ -23607,6 +23703,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
             .collect();
         let results = run_jobs(&again, opts.jobs, |i| {
             let fid = todo[i as usize];
+            let ct_opts = ct_opts.for_source(&prog.funcs[fid as usize].name);
             if env.clones.contains_key(&fid) {
                 verify_clone(prog, image, &env, fid, &ct_opts)
             } else {
@@ -23651,7 +23748,7 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
         } else {
             let at = Options {
                 at: Some(a),
-                ..opts.clone()
+                ..opts.for_source(&prog.funcs[fid as usize].name).into_owned()
             };
             verify_function(prog, image, &env, fid, &at)
         };
@@ -23708,8 +23805,9 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
                 let addr = env.func_addr[fid as usize].unwrap_or(0);
                 progress.start(&prog.funcs[fid as usize].name, addr, worker.as_deref());
             }
-            let shared = share_until(opts.deadline);
-            let fopts = shared.as_ref().unwrap_or(&fopts);
+            let own = fopts.for_source(&prog.funcs[fid as usize].name);
+            let shared = share_until(opts.deadline, &own);
+            let fopts = shared.as_ref().unwrap_or(&own);
             let o = assembly(&env, fid).unwrap_or_else(|| attempt(&env, fid, fopts));
             progress.done(&o.report, worker.as_deref());
             unfinished.fetch_sub(1, Relaxed);
@@ -24006,6 +24104,11 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset)
     // (What the passes above made of a result: see `long_as_int_unsettles`.)
     for (o, &fid) in outs.iter_mut().zip(&fids) {
         long_as_int_unsettles_outcome(prog, fid, o);
+        // Attach configured limits after all retries and cache reads.
+        // The source identity also covers renamed copies of this body.
+        if !opts.function_limits.is_empty() {
+            o.report.limits = Some(Box::new(opts.source_limits(&prog.funcs[fid as usize].name)));
+        }
     }
     let first_out = report.funcs.len();
     for o in outs {
@@ -25136,7 +25239,7 @@ fn source_calls_again(
             defer_library: false,
             share_of: None,
             spare: None,
-            ..opts.clone()
+            ..opts.for_source(&prog.funcs[fid as usize].name).into_owned()
         };
         (!run_deadline_reached(&for_calls)).then(|| verify_function(prog, image, env, fid, &for_calls))
     });
@@ -25260,7 +25363,8 @@ fn private_conventions(
             let addr = env.func_addr[c as usize].expect("verified caller");
             crate::timing::clocked(|| {
                 progress.trial(progress::Phase::Caller, name, addr, || {
-                    timed_function(prog, image, env, c, opts, |budget| {
+                    let own = opts.for_source(name);
+                    timed_function(prog, image, env, c, &own, |budget| {
                         guarded(prog, image, env, c, budget, || {
                             verify_following(prog, image, env, c, budget, &follow)
                         })
@@ -26674,6 +26778,7 @@ mod tests {
                 given_no_snan: false,
                 widen_non_snan: false,
                 source_calls: None,
+                limits: None,
                 modular_attempt: None,
                 note: None,
                 no_snan: false,
