@@ -672,6 +672,92 @@ fn supplied_division_source_does_not_replace_the_contract() {
     assert_eq!(func(&r, "weekday").status, Status::Proved, "{}", describe(&r));
 }
 
+/// GCC 16.2.1 -Os, Cortex-M0 (#314). The binary calls __aeabi_llsl where
+/// the source shifts. Its implementation also has a C definition.
+#[test]
+fn supplied_shift_source_and_the_shift_itself_are_checked_independently() {
+    let name = "__aeabi_llsl";
+    let shift = "x << (i & 63)";
+    let helper = "
+        Wide __aeabi_llsl(Wide x, unsigned n) {
+            unsigned lo = x, hi = x >> 32;
+            if (n >= 64) return 0;
+            if (n >= 32) return (Wide)(lo << (n - 32)) << 32;
+            if (!n) return x;
+            hi = (hi << n) | (lo >> (32 - n));
+            return ((Wide)hi << 32) | (lo << n);
+        }";
+    let code = [
+        0xb510, 0x2a3f, 0xd810, 0x2a1f, 0xd904, // dispatch on n
+        0x0001, 0x3a20, 0x4091, 0x2000, 0xbd10, // 32..63
+        0x2a00, 0xd0fc, 0x2320, 0x0004, 0x1a9b, 0x4091, 0x40dc, 0x4090, 0x4321, 0xe7f4, // 0..31
+        0x2000, 0x0001, 0xe7f1, // >= 64
+    ];
+    let check = |body: &[u16], definition: &str, expr: &str, only: bool| {
+        let caller = [0x233fu16, 0xb510, 0x401a, 0xf000, 0xf801, 0xbd10]; // mask r2; bl 1000c
+        let bytes: Vec<_> = caller.iter().chain(body).flat_map(|w| w.to_le_bytes()).collect();
+        let names = "10000 c T place\n1000c 2e T __aeabi_llsl\n";
+        let mut image = cverif::image::Image::from_raw(&bytes, 0x10000, names).unwrap();
+        image.profile = cverif::thumb::arch::Profile::from_cpu("cortex-m0").unwrap();
+        let src = format!(
+            "typedef unsigned long long Wide;
+             {definition}
+             Wide place(Wide x, unsigned i) {{ return {expr}; }}"
+        );
+        let p = cverif::c::parse_text("place.c", &src, &cverif::c::Options::for_image(&image)).unwrap();
+        let mut opts = Options::default();
+        if only {
+            opts.only.push("place".into());
+        }
+        verify(&p, &image, &opts)
+    };
+
+    // Without the definition the caller rests on the library proof.
+    let r = check(&code, "", shift, false);
+    assert_eq!(rests_on(&r, "place", name), "PROVED", "{}", describe(&r));
+    assert!(func(&r, "place").unconditional);
+
+    // Set the low bit for counts 32..63, independently in the binary and C.
+    let mut bad = code;
+    bad[8] = 0x2001; // movs r0,#1
+    let wrong = helper.replace("<< 32;", "<< 32 | 1;");
+    for (body, definition, correct_shift, matches_source) in [
+        (&code, helper, true, true),
+        (&code, wrong.as_str(), true, false),
+        (&bad, helper, false, false),
+        (&bad, wrong.as_str(), false, true),
+    ] {
+        let r = check(body, definition, shift, false);
+        let d = describe(&r);
+        assert!(func(&r, name).library.is_none(), "{d}");
+        for (f, proved) in [(name, matches_source), ("place", correct_shift)] {
+            let result = func(&r, f);
+            if proved {
+                assert_eq!(result.status, Status::Proved, "{d}");
+                assert!(result.unconditional && result.modulo.is_empty(), "{d}");
+            } else {
+                assert!(matches!(result.status, Status::Mismatch(_)), "{d}");
+            }
+        }
+    }
+
+    let r = check(&code, helper, shift, true);
+    assert!(func(&r, "place").unconditional, "{}", describe(&r));
+
+    // Explicit calls still depend on the callee's source proof.
+    let r = check(&bad, helper, "__aeabi_llsl(x, i & 63)", false);
+    assert_eq!(rests_on(&r, "place", name), "MISMATCH", "{}", describe(&r));
+    assert!(!func(&r, "place").unconditional);
+
+    // A symbol and C definition alone do not supply the missing instructions.
+    let r = check(&[], helper, shift, false);
+    assert!(
+        matches!(&func(&r, "place").status, Status::Unsupported(s) if s.contains("whose code is not in the input")),
+        "{}",
+        describe(&r)
+    );
+}
+
 /// #289. The source only takes the remainder in the true arm. A merged
 /// region must retain that operation when the binary calls its helper.
 #[test]
