@@ -156,7 +156,9 @@ At every compaction of the clause arena the solver checks that each clause is
 watched by exactly its first two literals and that each watcher refers to a
 retained clause. Each blocker's literal must belong to that clause and
 differ from the watched literal. A blocker can remain valid after the
-other watch moves. If propagation detects an invalid watch, the solver saves the
+other watch moves. Before a binary watch propagates a literal or reports
+a conflict, the solver checks both literals against the live clause.
+If propagation detects an invalid watch, the solver saves the
 record before raising the internal error. The diagnostic identifies the
 clause, the lists watching it and the number of compactions. The solver
 refuses further calls after a panic. With `CVERIF_SAT_CHECK`

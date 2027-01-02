@@ -3,8 +3,8 @@
 //! A compact, incremental, MiniSat-style conflict-driven clause-learning
 //! solver with no external dependencies:
 //!
-//! * two-watched-literal propagation with blocker literals; binary clauses
-//!   are propagated straight from the watch list without touching the arena;
+//! * two-watched-literal propagation with blocker literals; a true
+//!   blocker skips the clause without touching the arena;
 //! * first-UIP conflict analysis with recursive (but iteratively implemented)
 //!   learnt-clause minimisation;
 //! * VSIDS variable activities on a binary heap, phase saving;
@@ -107,6 +107,18 @@ struct Watcher {
 }
 
 impl Watcher {
+    /// A binary watcher supplies both the implication and the conflict
+    /// directly. Check the pair against its live clause before using it
+    /// (#254). Either literal can be the one that just became false.
+    #[inline]
+    fn valid_binary(self, arena: &[u32], watched: Lit) -> bool {
+        let c = (self.cref & !BIN) as usize;
+        let Some(&[2, flags, _, a, b]) = arena.get(c..c + HDR + 2) else {
+            return false;
+        };
+        flags & F_DELETED == 0 && ((watched.0 == a && self.blocker.0 == b) || (watched.0 == b && self.blocker.0 == a))
+    }
+
     /// Fetch a nonbinary clause and put the watch being processed second.  None if the
     /// watcher is not of a clause that watches `watched`: looked at in release builds too,
     /// with proof logging on or off, and propagation stops there with what
@@ -1162,10 +1174,10 @@ impl Solver {
         self.focused && self.allow[l.var() as usize] == 0
     }
 
-    /// The report of a watcher `w` that propagation found not to be of a clause watching
-    /// its literal `watched` (`Watcher::literals`), in the list it was walking: the first
-    /// `kept` watchers of that list are back in place, those from `next` on are not looked
-    /// at yet; `taken` is the list where it is not in its place (`propagate_logged`).
+    /// Report a watcher rejected by `Watcher::literals` or `Watcher::valid_binary`.
+    /// In the list for `watched`, the first `kept` watchers are back in place and those
+    /// from `next` on have yet to be visited. `propagate_logged` passes the list in
+    /// `taken` because it moves the list out of the table during propagation.
     ///
     /// Beyond the words at the reference, it says what tells the ways to such a state
     /// apart (issue #254, where only the first two literals were known): whether the
@@ -1185,7 +1197,7 @@ impl Solver {
         let arena = &self.arena[..];
         let at = (!watched).0 as usize;
         let walked = taken.unwrap_or(&self.watches[at][..]);
-        let c = w.cref as usize;
+        let c = (w.cref & !BIN) as usize;
         let words = arena.get(c..).unwrap_or_default();
         let len = words.first().map_or(0, |&l| l as usize);
         let lits = (len >= 2).then(|| words.get(HDR..HDR + len)).flatten();
@@ -1314,6 +1326,9 @@ impl Solver {
                     continue;
                 }
                 if w.cref & BIN != 0 {
+                    if !w.valid_binary(arena, false_lit) {
+                        self.invalid_watch(w, false_lit, j, i, None);
+                    }
                     ws[j] = w;
                     j += 1;
                     if bv == V_FALSE {
@@ -1401,6 +1416,9 @@ impl Solver {
                     continue;
                 }
                 if w.cref & BIN != 0 {
+                    if !w.valid_binary(&self.arena, false_lit) {
+                        self.invalid_watch(w, false_lit, j, i, Some(&ws[..]));
+                    }
                     ws[j] = w;
                     j += 1;
                     if bv == V_FALSE {
@@ -4411,6 +4429,42 @@ mod tests {
             s.cancel_until(1);
             s.cancel_until(0);
             assert_eq!(s.state_error(true), None);
+        }
+    }
+
+    #[test]
+    fn a_stray_binary_watch_cannot_refute_a_satisfiable_problem() {
+        // (a or b), !b, !c has a model with a true. A copy of a's
+        // watcher in c's list acts as (c or b). Depending on the order,
+        // that either propagates b or reports an immediate conflict.
+        let [a, b, c] = [0, 1, 2].map(pos);
+        assert!(brute_force(3, &[vec![a, b]], &[!b, !c]));
+        for logged in [false, true] {
+            for conflict in [false, true] {
+                let mut s = Solver::new();
+                if logged {
+                    s.enable_proof();
+                }
+                s.add_clause(&[a, b]);
+                s.ensure_var(c.var());
+                let stray = s.watches[(!a).0 as usize][0];
+                s.watches[(!c).0 as usize].push(stray);
+                // Queue both units before propagation to exercise the
+                // conflict path without first propagating !b.
+                s.enqueue(!c, NO_REF);
+                if conflict {
+                    s.enqueue(!b, NO_REF);
+                }
+                let what = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.propagate()))
+                    .expect_err("a binary watcher in the wrong list must stop propagation");
+                let what = what.downcast_ref::<String>().unwrap();
+                assert!(
+                    what.contains("invalid watch of Lit(4) with blocker Lit(2) at clause 0 "),
+                    "{what}"
+                );
+                assert!(what.contains("none of the clause's 2 literals is that one"), "{what}");
+                assert_eq!(s.trail.len(), if conflict { 2 } else { 1 });
+            }
         }
     }
 
