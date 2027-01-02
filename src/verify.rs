@@ -23639,7 +23639,8 @@ fn verify_placed(prog: &Program, image: &Image, opts: &Options, preset: &Preset,
             })
         });
         let outs = run_scheduled(&now, &workers, cheap_first, estimate, one, &priority, |job| {
-            runtime(job, ct_opts.deadline)
+            let sym = &image.symbols[job.symbol as usize];
+            progress.runtime(sym, job.timing, || runtime(job, ct_opts.deadline))
         });
         let contracts = contracts.map(|started| match started {
             Ok(h) => h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),

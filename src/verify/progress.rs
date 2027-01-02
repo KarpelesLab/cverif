@@ -156,6 +156,31 @@ impl Progress {
         o
     }
 
+    /// A runtime check in the first queue. Even when the deadline leaves no
+    /// time for it, close the worker's start line. Later checks run after `end`.
+    pub(super) fn runtime(
+        &self,
+        symbol: &crate::image::Symbol,
+        timing: bool,
+        run: impl FnOnce() -> Option<FuncOutcome>,
+    ) -> Option<FuncOutcome> {
+        if !self.on() {
+            return run();
+        }
+        let worker = self.worker();
+        let phase = Phase::Runtime { timing };
+        self.start_of(&symbol.name, symbol.addr, phase, worker.as_deref());
+        let outcome = run();
+        self.finish(
+            &symbol.name,
+            symbol.addr,
+            outcome.as_ref().map(|o| &o.report),
+            phase,
+            worker.as_deref(),
+        );
+        outcome
+    }
+
     fn start_of(&self, name: &str, addr: u32, phase: Phase, worker: Option<&str>) {
         if self.on() {
             // (What the `done` line says the function held is of this thread from here.)
@@ -200,32 +225,28 @@ impl Progress {
     }
 
     fn done_of(&self, r: &FuncReport, phase: Phase, worker: Option<&str>) {
+        self.finish(&r.name, r.addr, Some(r), phase, worker);
+    }
+
+    fn finish(&self, name: &str, addr: u32, report: Option<&FuncReport>, phase: Phase, worker: Option<&str>) {
         if self.on() {
-            // (A check that was stopped has no result: what its report reads is what the
-            // function had found when it was told to stop.)
-            let dropped = matches!(phase, Phase::Ct(c) if c.dropped);
-            let (status, detail) = match dropped {
-                true => ("dropped".to_string(), DROPPED),
-                false => (r.status.label().to_lowercase(), r.status.detail()),
+            let (status, detail) = match report {
+                // A stopped check's report holds only what it had found when told to stop.
+                Some(_) if matches!(phase, Phase::Ct(c) if c.dropped) => ("dropped".to_string(), DROPPED),
+                Some(r) => (r.status.label().to_lowercase(), r.status.detail()),
+                None => ("skipped".to_string(), "no result from early runtime check"),
             };
+            let (work, ms, cached) = report.map_or((0, 0, false), |r| (r.work, r.millis, r.cached));
             let text = format!(
-                "{{\"event\":\"done\",\"name\":{},\"address\":{},\"status\":{},\"detail\":{},\"work\":{},\"ms\":{},\"cached\":{}{}{}{}",
-                crate::explain::json_str(&r.name),
-                r.addr,
+                "{{\"event\":\"done\",\"name\":{},\"address\":{addr},\"status\":{},\"detail\":{},\"work\":{work},\"ms\":{ms},\"cached\":{cached}{}{}{}",
+                crate::explain::json_str(name),
                 crate::explain::json_str(&status),
                 crate::explain::json_str(detail),
-                r.work,
-                r.millis,
-                r.cached,
                 phase.fields(),
                 held(worker),
                 memory()
             );
-            self.event(
-                text,
-                worker,
-                matches!(phase, Phase::Function).then_some((&r.name, r.addr)),
-            );
+            self.event(text, worker, matches!(phase, Phase::Function).then_some((name, addr)));
         }
     }
 
@@ -275,6 +296,7 @@ pub(super) enum Phase {
     Resolve,
     Clone,
     Caller,
+    Runtime { timing: bool },
     Ct(Check),
 }
 
@@ -285,6 +307,8 @@ impl Phase {
             Self::Resolve => r#","phase":"resolve""#.into(),
             Self::Clone => r#","phase":"clone""#.into(),
             Self::Caller => r#","phase":"caller""#.into(),
+            Self::Runtime { timing: false } => r#","phase":"runtime""#.into(),
+            Self::Runtime { timing: true } => r#","phase":"runtime","timing":true"#.into(),
             Self::Ct(c) => {
                 let ahead = if c.ahead { ",\"ahead\":true" } else { "" };
                 format!(",\"phase\":\"ct\",\"round\":{}{ahead}", c.round)

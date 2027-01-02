@@ -335,7 +335,8 @@ fn phase_timings_include_early_runtime_checks() {
     std::fs::write(dir.join("app.nm"), "10000 4 T inc\n10004 8 T abs\n1000c 8 T labs\n").unwrap();
     std::fs::write(dir.join("app.c"), "unsigned inc(unsigned x) { return x + 1; }\n").unwrap();
     for jobs in ["1", "3"] {
-        let (out, _) = run(
+        let log = dir.join(format!("{jobs}.log"));
+        let (out, rounds) = run(
             cverif()
                 .current_dir(&dir)
                 .args(["--cpu", "cortex-m3", "--base", "0x10000", "--symbols", "app.nm"])
@@ -343,8 +344,42 @@ fn phase_timings_include_early_runtime_checks() {
                 .env("CVERIF_TIMING", "1")
                 .env("CVERIF_TEST_ADMIT_WAIT", "abs:80")
                 .env("CVERIF_TEST_ADMIT_WAITS", "1"),
-            &dir.join(format!("{jobs}.log")),
+            &log,
         );
+        // Early jobs and the ordinary function share the same workers, but
+        // only inc gets ordinary result lines. Keep all pairs before end.
+        assert_eq!(rounds.len(), 1);
+        assert_eq!(rounds[0].len(), 2);
+        let text = std::fs::read_to_string(log).unwrap();
+        let mut lines: Vec<_> = text.lines().map(Line::parse).collect();
+        assert_eq!(lines.pop().unwrap().event(), "end", "{text}");
+        let mut abs = Vec::new();
+        for line in &mut lines {
+            let (name, addr) = line.subject();
+            let runtime = match name.as_str() {
+                "inc" => false,
+                "abs" => {
+                    assert_eq!(addr, 0x10004.to_string());
+                    abs.push(line.elapsed());
+                    true
+                }
+                "labs" => {
+                    assert_eq!(addr, 0x1000c.to_string());
+                    true
+                }
+                _ => panic!("unexpected function: {text}"),
+            };
+            assert_eq!(line.get("phase"), runtime.then_some("runtime"), "{text}");
+            if line.event() == "done" {
+                assert_eq!(line.get("status"), Some("proved"), "{text}");
+            }
+            line.fields.retain(|(key, _)| key != "phase");
+        }
+        let by = workers(&lines, jobs.parse().unwrap());
+        assert_eq!(by.len(), 3, "{text}");
+        assert!(by.values().all(Option::is_some), "{text}");
+        assert_eq!(abs.len(), 2, "{text}");
+        assert!(abs[1] - abs[0] >= 80, "{text}");
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(err.matches(" s  environment: start ").count(), 1, "{err}");
         assert!(err.contains(" s  environment: constants "), "{err}");
@@ -373,27 +408,53 @@ fn early_runtime_wait_respects_the_first_part_deadline() {
         "unsigned inc(unsigned x){return x+1;} unsigned dec(unsigned x){return x-1;}",
     )
     .unwrap();
-    for jobs in ["1", "3"] {
-        let (out, _) = run(
-            cverif()
-                .current_dir(&dir)
-                .args(["--cpu", "cortex-m3", "--base", "0x10000", "--symbols", "app.nm"])
-                .args([
-                    "-j",
-                    jobs,
-                    "--timeout",
-                    "2",
-                    "--constant-time",
-                    "inc",
-                    "app.bin",
-                    "app.c",
-                ])
-                .env("CVERIF_TEST_FIRST_PART_MS", "250")
-                .env("CVERIF_TEST_ADMIT_WAIT", "abs:2500")
-                .env("CVERIF_TEST_ADMIT_WAITS", "1"),
-            &dir.join(format!("{jobs}.log")),
-        );
+    for (jobs, first_ms) in [("1", "250"), ("3", "250"), ("1", "0")] {
+        let log = dir.join(format!("{jobs}-{first_ms}.log"));
+        let mut cmd = cverif();
+        cmd.current_dir(&dir)
+            .args(["--cpu", "cortex-m3", "--base", "0x10000", "--symbols", "app.nm"])
+            .args([
+                "-j",
+                jobs,
+                "--timeout",
+                "2",
+                "--constant-time",
+                "inc",
+                "app.bin",
+                "app.c",
+            ])
+            .env("CVERIF_TEST_FIRST_PART_MS", first_ms);
+        if first_ms != "0" {
+            cmd.env("CVERIF_TEST_ADMIT_WAIT", "abs:2500")
+                .env("CVERIF_TEST_ADMIT_WAITS", "1");
+        }
+        let (out, rounds) = run(&mut cmd, &log);
         assert_eq!(verdicts(&out), ["PROVED inc", "PROVED dec", "PROVED abs"], "{out:?}");
+        assert!(rounds.iter().flatten().all(|l| l.get("name") != Some("abs")));
+
+        // A functional and a timing check can run for the same symbol.
+        // Even if neither gets a turn, both pairs end before the late retry.
+        let text = std::fs::read_to_string(&log).unwrap();
+        let lines: Vec<_> = text
+            .lines()
+            .map(Line::parse)
+            .filter(|l| l.get("name") == Some("abs"))
+            .collect();
+        assert_eq!(lines.len(), 4, "{text}");
+        for timing in [None, Some("true")] {
+            let pair: Vec<_> = lines.iter().filter(|l| l.get("timing") == timing).collect();
+            assert_eq!(pair.len(), 2, "{text}");
+            assert!(pair.iter().all(|l| l.get("phase") == Some("runtime")), "{text}");
+            assert_eq!(pair[0].event(), "start");
+            assert_eq!(pair[1].event(), "done");
+            assert!(
+                pair[0].worker().is_some() && pair[0].worker() == pair[1].worker(),
+                "{text}"
+            );
+            if first_ms == "0" {
+                assert_eq!(pair[1].get("status"), Some("skipped"), "{text}");
+            }
+        }
     }
 }
 

@@ -229,20 +229,24 @@ check uses `"phase":"caller"` and names the caller. Its two lines show
 how long the worker spent on the check, including any wait for memory.
 A successful check can also settle the caller's ordinary result.
 
-Every result of the report has its two lines before that `end`, under the name and the
-address the report gives it: a function, each further copy of a function that the image
-has more than once (`name @ 0x...`), a routine of an assembly file. So the `done` lines
-are as many as the results, or more where something is verified once more (below). The
-routines of the run-time library are the exception (the results with `"library"` in the
-JSON report): their contracts are checked apart from the functions, some of them after
-`end`, and the log has no lines for them.
+Runtime library checks scheduled in the initial queue have a `start` and a
+`done` with `"phase":"runtime"` and the worker name. A routine can have two
+checks at the same address. The one that also requests a timing check
+includes `"timing":true` on both lines. If the job returns no result, for
+example because the first part of the run ended before it could start,
+the `done` line says `"status":"skipped"`. The final report only includes
+the results the run needs.
+
+Each source function, additional copy (`name @ 0x...`) and assembly
+routine in the report has its two ordinary lines before `end`. Runtime
+library routines (results with `"library"` in the JSON report) have no
+ordinary result lines. Checks and retries after `end` are outside the
+progress log.
 
 Set `CVERIF_TIMING=1` to see elapsed time by phase on standard error.
 The initial queue (`verify functions` or `verify marked functions`)
-includes any runtime checks scheduled early. These can delay the first
-progress event or the first round even when every logged job has finished.
-The later `library routines` phase collects the results the callers need
-and runs any remaining checks.
+includes any runtime checks scheduled early. The later `library routines`
+phase collects the results the callers need and runs any remaining checks.
 
 A result that no worker verified as a function has its two lines like the others, once.
 With `--timeout` and constant-time marks, a function checked only as a callee given
