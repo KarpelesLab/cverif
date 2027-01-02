@@ -128,6 +128,9 @@ OPTIONS:
     --max-depth <N>        Maximum number of undetermined branches per path (default 40)
     --max-steps <N>        Maximum source blocks and instructions per path (default 20000)
     --time-limit <SECS>    Wall-clock safety net per function (default 300)
+    --function-limits <FUNC>:<KEY>=<N>[,<KEY>=<N>...]
+                           Override max-paths, max-depth, max-steps, work-limit or time-limit
+                           for one selected source definition (repeatable, e.g. draw:max-steps=120)
     --memory-limit <SIZE>  Keep the memory of the run under SIZE (bytes, or with K, M, G, T),
                            as far as it can: fewer functions verified at once as memory
                            runs short, and a function that needs more than is left given up
@@ -382,8 +385,50 @@ fn load_arg(v: Option<String>, what: &str) -> Result<(PathBuf, u32), String> {
     })
 }
 
-fn parse_args() -> Result<Option<Args>, String> {
-    let mut it = std::env::args().skip(1).peekable();
+fn time_limit(seconds: u64) -> Option<Duration> {
+    let duration = Duration::from_secs(seconds);
+    std::time::Instant::now().checked_add(duration)?;
+    Some(duration)
+}
+
+fn function_limits_arg(opts: &mut Options, arg: Option<&str>) -> Result<(), String> {
+    // A Rust path or an exported symbol can itself contain colons.
+    let syntax = "--function-limits needs FUNC:KEY=N[,KEY=N...]";
+    let arg = arg.ok_or(syntax)?;
+    let (name, settings) = arg
+        .rsplit_once(':')
+        .filter(|(name, _)| !name.trim().is_empty())
+        .ok_or(syntax)?;
+    let limits = std::sync::Arc::make_mut(&mut opts.function_limits)
+        .entry(name.to_string())
+        .or_default();
+    for setting in settings.split(',') {
+        let (key, value) = setting
+            .split_once('=')
+            .filter(|(key, _)| !key.is_empty())
+            .ok_or_else(|| format!("--function-limits {arg}: expected KEY=N"))?;
+        let invalid = |_| format!("--function-limits {arg}: {key} needs a nonnegative integer");
+        let duplicate = match key {
+            "max-steps" => limits.max_steps.replace(value.parse().map_err(invalid)?).is_some(),
+            "max-paths" => limits.max_paths.replace(value.parse().map_err(invalid)?).is_some(),
+            "max-depth" => limits.max_depth.replace(value.parse().map_err(invalid)?).is_some(),
+            "work-limit" => limits.work_limit.replace(value.parse().map_err(invalid)?).is_some(),
+            "time-limit" => {
+                let duration = time_limit(value.parse().map_err(invalid)?)
+                    .ok_or_else(|| format!("--function-limits {arg}: time-limit is too large"))?;
+                limits.time_limit.replace(duration).is_some()
+            }
+            _ => return Err(format!("--function-limits {arg}: unknown limit {key}")),
+        };
+        if duplicate {
+            return Err(format!("--function-limits: duplicate {key} for {name}"));
+        }
+    }
+    Ok(())
+}
+
+fn parse_args(args: impl Iterator<Item = String>) -> Result<Option<Args>, String> {
+    let mut it = args.peekable();
     let mut pos: Vec<PathBuf> = Vec::new();
     let mut a = Args {
         binary: PathBuf::new(),
@@ -549,6 +594,7 @@ fn parse_args() -> Result<Option<Args>, String> {
             "--max-paths" => a.opts.limits.max_paths = num(it.next(), "--max-paths")? as usize,
             "--max-depth" => a.opts.limits.max_depth = num(it.next(), "--max-depth")? as usize,
             "--max-steps" => a.opts.limits.max_steps = num(it.next(), "--max-steps")?,
+            "--function-limits" => function_limits_arg(&mut a.opts, it.next().as_deref())?,
             "--no-modular" => a.opts.modular = false,
             "--no-merge" => a.opts.merge = false,
             "--merge-only" => a.opts.merge_only = true,
@@ -607,11 +653,7 @@ fn parse_args() -> Result<Option<Args>, String> {
                 a.memory_limit = Some(bytes);
             }
             "--time-limit" => {
-                let duration = Duration::from_secs(num(it.next(), "--time-limit")?);
-                std::time::Instant::now()
-                    .checked_add(duration)
-                    .ok_or("--time-limit is too large")?;
-                a.opts.time_limit = duration;
+                a.opts.time_limit = time_limit(num(it.next(), "--time-limit")?).ok_or("--time-limit is too large")?;
             }
             "-I" => a
                 .copts
@@ -749,6 +791,9 @@ fn parse_args() -> Result<Option<Args>, String> {
     if a.compare && !a.compile_commands.is_empty() {
         return Err("--compile-commands is not supported with --compare".into());
     }
+    if a.compare && !a.opts.function_limits.is_empty() {
+        return Err("--function-limits is not supported with --compare".into());
+    }
     if !expanded.is_empty() && a.compare {
         return Err("--rust-expanded is not supported with --compare".into());
     }
@@ -797,6 +842,8 @@ fn parse_args() -> Result<Option<Args>, String> {
         if pos.len() < 2 {
             return Err("--compare expects two binaries".into());
         }
+    } else if pos.len() == 1 && a.compile_commands.is_empty() && !a.opts.function_limits.is_empty() {
+        return Err("--function-limits requires source inputs".into());
     } else if pos.len() == 1 && a.compile_commands.is_empty() && !a.opts.only.is_empty() {
         return Err(format!(
             "--only requires source files or --compare (requested {:?})",
@@ -810,6 +857,100 @@ fn parse_args() -> Result<Option<Args>, String> {
     a.binary = pos.remove(0);
     a.sources = pos;
     Ok(Some(a))
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Args, String> {
+        parse_args(args.iter().copied().map(str::to_owned))?.ok_or_else(|| "expected arguments".into())
+    }
+
+    #[test]
+    fn function_limits_combine_without_replacing_global_defaults() {
+        let opts = parse(&[
+            "--max-depth",
+            "10",
+            "--function-limits",
+            "sample::draw:max-steps=120,time-limit=5",
+            "--function-limits",
+            "total:max-depth=0,time-limit=0",
+            "--function-limits",
+            "sample::draw:max-paths=13,work-limit=2400000",
+            "--max-steps",
+            "30000",
+            "sample.o",
+            "sample.rs",
+        ])
+        .unwrap()
+        .opts;
+        assert_eq!(opts.limits.max_depth, 10);
+        assert_eq!(opts.limits.max_steps, 30000);
+        assert!(opts.only.is_empty());
+        assert_eq!(opts.function_limits.len(), 2);
+        let draw = &opts.function_limits["sample::draw"];
+        assert_eq!(draw.max_steps, Some(120));
+        assert_eq!(draw.time_limit, Some(Duration::from_secs(5)));
+        assert_eq!(draw.max_paths, Some(13));
+        assert_eq!(draw.work_limit, Some(2400000));
+        assert_eq!(draw.max_depth, None);
+        assert_eq!(opts.function_limits["total"].max_depth, Some(0));
+        assert_eq!(opts.function_limits["total"].max_steps, None);
+        assert_eq!(opts.function_limits["total"].time_limit, Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn function_limits_reject_invalid_and_repeated_settings() {
+        assert!(parse(&["--function-limits"]).is_err_and(|e| e.contains("--function-limits")));
+        for arg in [
+            "draw",
+            ":max-steps=120",
+            "draw:",
+            "draw:=120",
+            "draw:max-steps",
+            "draw:max-steps=",
+            "draw:max-steps=1,",
+            "draw:max-depth=-1",
+            "draw:work-limit=18446744073709551616",
+            "draw:time-limit=18446744073709551615",
+            "draw:max-paths=1,max-paths=1",
+            "draw:memory-limit=100",
+            "draw:timeout=1",
+            "draw:library-work-limit=1",
+            "draw:strict-stack=1",
+        ] {
+            let result = parse(&["--function-limits", arg, "sample.o", "sample.c"]);
+            assert!(result.is_err_and(|e| e.contains("--function-limits")), "{arg}");
+        }
+        let repeated = parse(&[
+            "--function-limits",
+            "draw:max-steps=120",
+            "--function-limits",
+            "draw:max-steps=130",
+            "sample.o",
+            "sample.c",
+        ]);
+        assert!(repeated.is_err_and(|e| e.contains("duplicate max-steps for draw")));
+    }
+
+    #[test]
+    fn function_limits_require_source_verification() {
+        let with_limits = |args: &[&str]| {
+            let mut argv = vec!["--function-limits", "draw:max-steps=120"];
+            argv.extend_from_slice(args);
+            parse(&argv)
+        };
+        for args in [
+            &["--compare", "old.o", "new.o", "sample.c"][..],
+            &["--discover", "sample.o"],
+            &["--dump-binary", "draw", "sample.o"],
+        ] {
+            assert!(with_limits(args).is_err_and(|e| e.contains("--function-limits")));
+        }
+        assert!(with_limits(&["--discover", "sample.o", "sample.c"]).is_ok());
+        assert!(with_limits(&["--compile-commands", "compile_commands.json", "sample.o"]).is_ok());
+    }
 }
 
 fn split_define(d: &str) -> (String, String) {
@@ -2201,7 +2342,7 @@ fn main() -> ExitCode {
             number("CVERIF_TEST_PAUSE_UNTIL"),
         );
     }
-    let args = match parse_args() {
+    let args = match parse_args(std::env::args().skip(1)) {
         Ok(Some(a)) => a,
         Ok(None) => return ExitCode::SUCCESS,
         Err(e) => {

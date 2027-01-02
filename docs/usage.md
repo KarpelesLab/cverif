@@ -1313,6 +1313,30 @@ default 20000). A long fixed-size loop can reach the step limit on a
 single path. For example, `cverif --max-steps 90000 steps.o steps.c`
 allows more steps while keeping the work and time limits in effect.
 
+`--function-limits` changes the search limits for one function while keeping
+the dependency analysis and coverage report for the whole run. For example,
+this gives `draw` up to 120 steps per path and every other function up to
+20000, with a five-second limit for each function.
+
+```sh
+cverif --max-steps 20000 --time-limit 5 \
+    --function-limits draw:max-steps=120 --json report.json sample.o sample.c
+```
+
+Give one or more comma-separated settings after the function name, as in
+`--function-limits draw:max-depth=10,work-limit=2400000`. The keys are
+`max-steps`, `max-depth`, `max-paths`, `work-limit` and `time-limit` (seconds).
+You can repeat the option, setting each key at most once per function.
+Omitted limits inherit the global values regardless of argument order.
+`--timeout` and `--memory-limit` still apply to the whole run.
+
+Use the exact name of a single source definition selected for verification,
+including the crate path for Rust where applicable. Unknown or ambiguous
+names, aliases and names excluded by `--only` are errors. The option requires
+source inputs and is unavailable with `--compare`. When you use it, the JSON
+report includes the effective `limits` for each selected source function.
+The cache accounts for these limits when deciding which results to reuse.
+
 `--only <function>` (repeatable) selects the functions to verify. Each name
 must match a function with code. Use the name shown in the report, including
 the [crate path or exported name for Rust](rust.md#function-names-and-calling-conventions).
@@ -1468,7 +1492,7 @@ unknown mark rather than ignored.
 | `--data` | [Raw images](#raw-images-bytes-no-symbol-covers) |
 | `--unknown` | [Raw images](#raw-images-memory-whose-contents-may-change) |
 | `--cpu`, `--fpu`, `--unalign-trp-clear` | [The core](#the-core) |
-| `-j`, `--work-limit`, `--library-work-limit`, `--time-limit`, `--timeout`, `--memory-limit`, `--max-paths`, `--max-depth`, `--max-steps`, `--only` | [Speed and limits](#speed-and-limits) |
+| `-j`, `--work-limit`, `--library-work-limit`, `--time-limit`, `--timeout`, `--memory-limit`, `--max-paths`, `--max-depth`, `--max-steps`, `--function-limits`, `--only` | [Speed and limits](#speed-and-limits) |
 | `--certify` | [Certified answers](#certified-answers) |
 | `--cache` | [`--cache`](#keeping-proofs-between-runs---cache) |
 | `-fshort-enums`, `-fno-short-enums`, `--list-unsupported`, `--explain-flags` | [Other options](#other-options) |
