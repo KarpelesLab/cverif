@@ -116,7 +116,9 @@ impl Watcher {
         let c = self.cref as usize;
         let start = c + HDR;
         let len = *arena.get(c)? as usize;
-        if len < 3 || len > arena.len().saturating_sub(start) {
+        // A sweep leaves the words of deleted clauses in the arena
+        // until compaction. Never move a watch or propagate from them.
+        if len < 3 || len > arena.len().saturating_sub(start) || arena[c + 1] & F_DELETED != 0 {
             return None;
         }
         if arena[start] == watched.0 {
@@ -4409,6 +4411,38 @@ mod tests {
             s.cancel_until(1);
             s.cancel_until(0);
             assert_eq!(s.state_error(true), None);
+        }
+    }
+
+    #[test]
+    fn a_stale_watch_must_not_reactivate_a_deleted_clause() {
+        for logged in [false, true] {
+            let mut s = Solver::new();
+            if logged {
+                s.enable_proof();
+            }
+            // Leave enough live clauses for a sweep without compaction.
+            for v in [0, 3, 6, 9, 12] {
+                s.add_clause(&[pos(v), pos(v + 1), pos(v + 2)]);
+            }
+            let index = neg(0).0 as usize;
+            let stale = s.watches[index][0];
+            let deleted = s.clauses.remove(0);
+            s.mark_deleted(deleted);
+            s.sweep();
+            assert!(s.watches[index].is_empty());
+            assert_eq!(s.compactions, 0);
+            // Inject a stale watcher. The old literals still look like
+            // valid watches until the next compaction.
+            s.watches[index].push(stale);
+            s.enqueue(neg(0), NO_REF);
+            let what = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.propagate()))
+                .expect_err("a deleted clause must not propagate");
+            let what = what.downcast_ref::<String>().unwrap();
+            assert!(
+                what.contains("invalid watch") && what.contains("and is deleted"),
+                "{what}"
+            );
         }
     }
 
