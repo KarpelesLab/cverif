@@ -563,6 +563,14 @@ pub const SPECS: &[Spec] = &[
     },
 ];
 
+/// Compiler runtime shifts of a 64-bit value in r1:r0 by the count in r2.
+pub(crate) fn wide_shift(name: &str) -> bool {
+    matches!(
+        name,
+        "__aeabi_llsl" | "__aeabi_llsr" | "__aeabi_lasr" | "__ashldi3" | "__lshrdi3" | "__ashrdi3"
+    )
+}
+
 pub(crate) const WIDEN: &[&str] = &["__aeabi_f2d", "__extendsfdf2"];
 
 /// Some widening routines preserve the signalling bit. Retry the same

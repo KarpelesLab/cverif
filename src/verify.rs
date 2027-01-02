@@ -9276,7 +9276,7 @@ pub(crate) fn model_runtime_call(ctx: &mut Ctx, m: &mut Machine, name: &str, cou
             out[0] = Some(lo);
             out[1] = Some(hi);
         }
-        "__aeabi_llsl" | "__aeabi_llsr" | "__aeabi_lasr" | "__ashldi3" | "__lshrdi3" | "__ashrdi3" => {
+        n if crate::library::wide_shift(n) => {
             let amt = tm.zext(r[2], 64);
             let v = match name {
                 "__aeabi_llsl" | "__ashldi3" => tm.shl(a64, amt),
@@ -10899,6 +10899,21 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     },
                     None => name,
                 };
+                // A supplied shift helper is compared with its own source, which
+                // need not compute a shift (#314). For a compiler-generated call
+                // execute the linked instructions on the caller's path, including
+                // any veneer. The name chooses only to follow the code. Explicit
+                // source calls and calls the linker can replace remain events.
+                if crate::library::wide_shift(&name)
+                    && cx.events.get(k).is_none_or(|ev| ev.name != name)
+                    && weak_bound.is_none()
+                    && !job.env.lib_unresolved.contains(&name)
+                    && own_definition(job, called).is_some()
+                    && let Some(at) = called.filter(|&a| code_at(job.image, a))
+                {
+                    m.follow_call(at);
+                    continue;
+                }
                 // A fortified library call (`__memcpy_chk(d, s, n, size of d)`) is the plain
                 // call the source makes: it differs only where the plain one would overflow
                 // the destination, which is undefined.  The size is the compiler's knowledge.
@@ -11121,9 +11136,14 @@ fn run_seg_body<'a>(ctx: &mut Ctx, job: &Job<'a>, ctl: &SegCtl) -> R<SegEnd<'a>>
                     }
                 }
                 let no_code = |name: &str| {
-                    Stop::Unsupported(format!(
-                        "binary calls {name}, whose code is not in the input, for what the source does itself"
-                    ))
+                    let why = if weak_bound.as_deref() == Some(name) {
+                        "whose code the link may replace (a weak symbol of the object file)"
+                    } else if name == entry && call_target(job, called).is_some_and(|a| code_at(job.image, a)) {
+                        "whose code has no verified library contract"
+                    } else {
+                        "whose code is not in the input"
+                    };
+                    Stop::Unsupported(format!("binary calls {name}, {why}, for what the source does itself"))
                 };
                 if p.rust.contains_key(&job.fid)
                     && crate::rust::symbols::runtime_helper(&name)

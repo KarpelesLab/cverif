@@ -3686,6 +3686,17 @@ a long multiply.
 with one conforming implementation, so they can be proved but are never reported as
 different on the returned value alone.
 
+### Supplied 64-bit shift helpers
+
+When the program supplies a definition of `__aeabi_llsl`, `__aeabi_llsr`,
+`__aeabi_lasr` or their libgcc equivalents, the helper's own verdict
+compares the code with that definition. For a shift written as `<<` or
+`>>`, cverif executes the linked helper's instructions in the caller's
+proof. A helper that always returns zero can agree with its own source
+and still make the caller fail. Explicit source calls use the usual
+call comparison. A weak binding that the linker can still replace
+cannot establish the result of a shift.
+
 ### Division routines proved step by step
 
 libgcc's `__udivsi3` and `__divsi3` for cores without a divide instruction (and their

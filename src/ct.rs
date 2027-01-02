@@ -5963,7 +5963,7 @@ pub fn helper_words(name: &str) -> usize {
         | "__aeabi_idivmod" => 2,
         "__aeabi_uldivmod" | "__aeabi_ldivmod" | "__udivdi3" | "__divdi3" | "__umoddi3" | "__moddi3"
         | "__aeabi_lmul" | "__muldi3" | "__aeabi_lcmp" | "__aeabi_ulcmp" => 4,
-        "__aeabi_llsl" | "__aeabi_llsr" | "__aeabi_lasr" | "__ashldi3" | "__lshrdi3" | "__ashrdi3" => 3,
+        n if crate::library::wide_shift(n) => 3,
         "__clzsi2" | "__ctzsi2" | "__popcountsi2" | "__bswapsi2" | "__paritysi2" | "__ffssi2" => 1,
         "__clzdi2" | "__ctzdi2" | "__popcountdi2" => 2,
         "fabsf" => 1,
